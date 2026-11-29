@@ -4,6 +4,7 @@
 
 pub mod catalog;
 pub mod classify;
+pub mod drift;
 pub mod identity;
 pub mod jev;
 pub mod plan;

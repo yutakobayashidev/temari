@@ -6,6 +6,7 @@ use std::path::Path;
 use anyhow::{Result, bail};
 
 use crate::classify::{Classifier, Judgement, Thresholds};
+use crate::drift;
 use crate::questions;
 use crate::store::{Store, WorkspaceRecord};
 use crate::time::now_secs;
@@ -23,10 +24,22 @@ pub struct PlannedMove {
 pub struct HeldItem {
     pub item: ScannedItem,
     pub judgement: Judgement,
+    pub reason: HoldReason,
+}
+
+/// Why an Eligible Item stays where it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HoldReason {
+    /// No single Destination clearly fits it; a Question is opened for it.
+    Unclear,
+    /// Its Destination is in Structure Drift. The Drift has its own Question,
+    /// and the Item is classified again once the Drift is resolved.
+    Drift,
 }
 
 /// The moves proposed for one Run, plus the Items it leaves alone and why.
-/// Making a Plan opens a Question for each Held Item that has none open.
+/// Making a Plan opens a Question for each Held Item that no Destination
+/// clearly fits and has none open, and one for each Structure Drift.
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
     pub moves: Vec<PlannedMove>,
@@ -34,6 +47,8 @@ pub struct Plan {
     pub waiting: Vec<ScannedItem>,
     pub moved_back: Vec<ScannedItem>,
     pub excluded: Vec<ScannedItem>,
+    /// Destinations in Structure Drift; nothing moves into them.
+    pub drifts: Vec<drift::Drift>,
 }
 
 /// All moves of a Plan that go to the same Destination.
@@ -70,7 +85,11 @@ pub fn make_plan(
     if structure.destinations.is_empty() {
         bail!("this Workspace has no accepted Structure yet");
     }
-    let mut plan = Plan::default();
+    let mut plan = Plan {
+        drifts: drift::sync(store, ws)?,
+        ..Plan::default()
+    };
+    let drifted: HashSet<String> = plan.drifts.iter().map(|d| d.destination.clone()).collect();
     let mut eligible = Vec::new();
     let scanned = workspace::scan(store, ws, readiness)?;
     questions::close_settled(store, ws, &scanned)?;
@@ -90,7 +109,14 @@ pub fn make_plan(
     };
     let mut taken = HashSet::new();
     for (item, judgement) in eligible.into_iter().zip(judgements) {
-        if thresholds.accepts(&judgement) && structure.get(&judgement.choice).is_some() {
+        let settled = thresholds.accepts(&judgement) && structure.get(&judgement.choice).is_some();
+        if settled && drifted.contains(&judgement.choice) {
+            plan.held.push(HeldItem {
+                item,
+                judgement,
+                reason: HoldReason::Drift,
+            });
+        } else if settled {
             let dst = free_target(
                 &ws.path,
                 &ws.library,
@@ -105,7 +131,11 @@ pub fn make_plan(
             });
         } else {
             store.open_question(ws.id, item.file, &item.name, now_secs())?;
-            plan.held.push(HeldItem { item, judgement });
+            plan.held.push(HeldItem {
+                item,
+                judgement,
+                reason: HoldReason::Unclear,
+            });
         }
     }
     Ok(plan)

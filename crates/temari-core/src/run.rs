@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, bail};
 
+use crate::drift;
 use crate::identity::{FileId, Stamp, fingerprint};
 use crate::plan::PlannedMove;
 use crate::rename::rename_noreplace;
@@ -65,15 +66,20 @@ pub(crate) fn apply_as(
             reason: None,
             fingerprint: None,
         };
-        if let Some(reason) = revalidate(&ws.path, &rec) {
-            store.record_skipped(&rec, reason)?;
-            report.skipped.push((rec.src, reason.to_string()));
+        let reason = match revalidate(&ws.path, &rec) {
+            Some(reason) => Some(reason.to_string()),
+            None => drift::blocked(store, ws, &rec.destination)?,
+        };
+        if let Some(reason) = reason {
+            store.record_skipped(&rec, &reason)?;
+            report.skipped.push((rec.src, reason));
             continue;
         }
         let src = ws.path.join(&rec.src);
         let dst = ws.path.join(&rec.dst);
         rec.fingerprint = Some(fingerprint(&src)?);
         ensure_dirs(store, ws, run_id, &rec.dst)?;
+        drift::remember(store, ws, &rec.destination)?;
         let id = store.record_intended(&rec)?;
         match rename_noreplace(&src, &dst) {
             Ok(()) => {
@@ -224,8 +230,18 @@ pub fn undo_run(store: &Store, ws: &WorkspaceRecord, run: i64) -> Result<UndoRep
         report.returned += 1;
     }
     for dir in store.run_dirs(run)? {
-        if fs::remove_dir(ws.path.join(&dir)).is_ok() {
+        let path = ws.path.join(&dir);
+        let here = fs::symlink_metadata(&path).ok().map(|x| FileId::of(&x));
+        if fs::remove_dir(&path).is_ok() {
             report.removed_dirs += 1;
+            // Temari removed this Destination's folder, so it is not Drift.
+            if let Some(name) = here
+                .map(|id| store.destination_of_folder(ws.id, id))
+                .transpose()?
+                .flatten()
+            {
+                store.forget_destination_folder(ws.id, &name)?;
+            }
         }
     }
     Ok(report)

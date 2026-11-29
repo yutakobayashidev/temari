@@ -50,7 +50,7 @@ _Avoid_: Fallback, Others, misc
 ### Decisions left to the user
 
 **Question**:
-A decision Temari asks the user to make because it must not make it alone; an Item has at most one open Question, and Temari keeps the answer.
+A decision Temari asks the user to make because it must not make it alone, about a Held Item or a Structure Drift; an Item or a Destination has at most one open Question, and Temari keeps the answer.
 _Avoid_: Pending folder, needs attention
 
 **Moved-Back Item**:

@@ -118,7 +118,8 @@ pub fn open(store: &Store, path: &Path) -> Result<WorkspaceRecord> {
 }
 
 /// Lists Items directly under the Workspace. Pre-existing Folders, the
-/// Library, hidden entries, and symbolic links are left out.
+/// Library, Destination folders moved out of it, hidden entries, and
+/// symbolic links are left out.
 pub fn scan(store: &Store, ws: &WorkspaceRecord, readiness: Readiness) -> Result<Vec<ScannedItem>> {
     let now = now_secs();
     let mut items = Vec::new();
@@ -130,6 +131,11 @@ pub fn scan(store: &Store, ws: &WorkspaceRecord, readiness: Readiness) -> Result
         let stamp = Stamp::of(&meta);
         let baseline = store.baseline_kind(ws.id, file)?;
         if baseline == Some(true) {
+            continue;
+        }
+        // A Destination folder moved out of the Library is Structure Drift,
+        // not an Item to organize.
+        if store.destination_of_folder(ws.id, file)?.is_some() {
             continue;
         }
         let first_seen = store.first_seen(ws.id, file, now)?;

@@ -123,6 +123,35 @@ impl Answer {
     }
 }
 
+/// An open Question about a Destination in Structure Drift.
+#[derive(Clone, Debug)]
+pub struct DriftQuestionRecord {
+    pub id: i64,
+    pub destination: String,
+    pub opened_at: i64,
+}
+
+/// The answer a user gave to a Question about Structure Drift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriftAnswer {
+    /// The folder's new name became the Destination's name.
+    Adopt,
+    /// A folder with the Destination's name was made again.
+    Recreate,
+    /// The Destination was removed from the Structure.
+    Remove,
+}
+
+impl DriftAnswer {
+    fn as_str(self) -> &'static str {
+        match self {
+            DriftAnswer::Adopt => "adopt",
+            DriftAnswer::Recreate => "recreate",
+            DriftAnswer::Remove => "remove",
+        }
+    }
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS workspaces (
   id INTEGER PRIMARY KEY,
@@ -204,6 +233,26 @@ CREATE TABLE IF NOT EXISTS questions (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_question_per_item
   ON questions(workspace_id, dev, ino) WHERE state = 'open';
+CREATE TABLE IF NOT EXISTS destination_folders (
+  workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
+  name TEXT NOT NULL,
+  dev INTEGER NOT NULL,
+  ino INTEGER NOT NULL,
+  PRIMARY KEY (workspace_id, name)
+);
+CREATE TABLE IF NOT EXISTS drift_questions (
+  id INTEGER PRIMARY KEY,
+  workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
+  destination TEXT NOT NULL,
+  opened_at INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('open', 'answered', 'closed')),
+  answer TEXT CHECK (answer IN ('adopt', 'recreate', 'remove')),
+  new_name TEXT,
+  settled_at INTEGER,
+  reason TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_question_per_destination
+  ON drift_questions(workspace_id, destination) WHERE state = 'open';
 ";
 
 impl Store {
@@ -364,6 +413,11 @@ impl Store {
                 params![ws, i as i64, d.name, d.description],
             )?;
         }
+        tx.execute(
+            "DELETE FROM destination_folders WHERE workspace_id = ?1
+               AND name NOT IN (SELECT name FROM destinations WHERE workspace_id = ?1)",
+            params![ws],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -390,6 +444,194 @@ impl Store {
 
     pub fn structure(&self, ws: i64) -> Result<Structure> {
         structure_in(&self.conn, ws)
+    }
+
+    /// Renames a Destination, and rewrites the records of moves into it and
+    /// of folders made for it, so Undo finds Items under the new name. The
+    /// Structure is left as it was if the new name is invalid.
+    pub fn rename_destination(&mut self, ws: i64, old: &str, new: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let mut s = structure_in(&tx, ws)?;
+        let Some(d) = s.destinations.iter_mut().find(|d| d.name == old) else {
+            bail!("there is no Destination named {old:?}");
+        };
+        d.name = new.to_string();
+        s.validate()?;
+        tx.execute(
+            "UPDATE destinations SET name = ?3 WHERE workspace_id = ?1 AND name = ?2",
+            params![ws, old, new],
+        )?;
+        tx.execute(
+            "UPDATE destination_folders SET name = ?3 WHERE workspace_id = ?1 AND name = ?2",
+            params![ws, old, new],
+        )?;
+        let library: String = tx.query_row(
+            "SELECT library FROM workspaces WHERE id = ?1",
+            params![ws],
+            |r| r.get(0),
+        )?;
+        let (old_dir, new_dir) = (format!("{library}/{old}"), format!("{library}/{new}"));
+        let runs = "run_id IN (SELECT id FROM runs WHERE workspace_id = ?1)";
+        tx.execute(
+            &format!(
+                "UPDATE moves SET destination = ?3, dst = ?5 || substr(dst, length(?4) + 1)
+                 WHERE {runs} AND destination = ?2 AND substr(dst, 1, length(?4) + 1) = ?4 || '/'"
+            ),
+            params![ws, old, new, old_dir, new_dir],
+        )?;
+        tx.execute(
+            &format!(
+                "UPDATE run_dirs SET path = ?3 || substr(path, length(?2) + 1)
+                 WHERE {runs} AND (path = ?2 OR substr(path, 1, length(?2) + 1) = ?2 || '/')"
+            ),
+            params![ws, old_dir, new_dir],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Removes a Destination from the Structure and forgets its folder. The
+    /// folder and the Items in it are left on disk.
+    pub fn remove_destination(&mut self, ws: i64, name: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let n = tx.execute(
+            "DELETE FROM destinations WHERE workspace_id = ?1 AND name = ?2",
+            params![ws, name],
+        )?;
+        if n == 0 {
+            bail!("there is no Destination named {name:?}");
+        }
+        tx.execute(
+            "DELETE FROM destination_folders WHERE workspace_id = ?1 AND name = ?2",
+            params![ws, name],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ----- Destination folders -----
+
+    /// Remembers the identity of the folder that holds a Destination.
+    pub fn record_destination_folder(&self, ws: i64, name: &str, id: FileId) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO destination_folders (workspace_id, name, dev, ino) VALUES (?1, ?2, ?3, ?4)",
+            params![ws, name, id.dev as i64, id.ino as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn forget_destination_folder(&self, ws: i64, name: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM destination_folders WHERE workspace_id = ?1 AND name = ?2",
+            params![ws, name],
+        )?;
+        Ok(())
+    }
+
+    /// The identity of the folder Temari knows for a Destination, if any.
+    pub fn destination_folder(&self, ws: i64, name: &str) -> Result<Option<FileId>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT dev, ino FROM destination_folders WHERE workspace_id = ?1 AND name = ?2",
+                params![ws, name],
+                file_id_row,
+            )
+            .optional()?)
+    }
+
+    /// Every remembered Destination folder, by Destination name.
+    pub fn destination_folders(&self, ws: i64) -> Result<Vec<(String, FileId)>> {
+        let mut st = self.conn.prepare(
+            "SELECT name, dev, ino FROM destination_folders WHERE workspace_id = ?1 ORDER BY name",
+        )?;
+        let rows = st
+            .query_map(params![ws], |r| {
+                Ok((
+                    r.get(0)?,
+                    FileId {
+                        dev: r.get::<_, i64>(1)? as u64,
+                        ino: r.get::<_, i64>(2)? as u64,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// The Destination whose remembered folder has this identity, if any.
+    pub fn destination_of_folder(&self, ws: i64, id: FileId) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT name FROM destination_folders WHERE workspace_id = ?1 AND dev = ?2 AND ino = ?3",
+                params![ws, id.dev as i64, id.ino as i64],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    // ----- Questions about Structure Drift -----
+
+    /// Opens a Question about a drifted Destination unless one is already
+    /// open. Returns `true` if a new Question was opened.
+    pub fn open_drift_question(&self, ws: i64, destination: &str, now: i64) -> Result<bool> {
+        let n = self.conn.execute(
+            "INSERT OR IGNORE INTO drift_questions (workspace_id, destination, opened_at, state)
+             VALUES (?1, ?2, ?3, 'open')",
+            params![ws, destination, now],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Open Questions about Structure Drift, oldest first.
+    pub fn open_drift_questions(&self, ws: i64) -> Result<Vec<DriftQuestionRecord>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, destination, opened_at FROM drift_questions
+             WHERE workspace_id = ?1 AND state = 'open' ORDER BY id",
+        )?;
+        let rows = st
+            .query_map(params![ws], |r| {
+                Ok(DriftQuestionRecord {
+                    id: r.get(0)?,
+                    destination: r.get(1)?,
+                    opened_at: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn answer_drift_question(
+        &self,
+        question: i64,
+        answer: DriftAnswer,
+        new_name: Option<&str>,
+        now: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE drift_questions SET state = 'answered', answer = ?2, new_name = ?3,
+               settled_at = ?4, reason = NULL
+             WHERE id = ?1",
+            params![question, answer.as_str(), new_name, now],
+        )?;
+        Ok(())
+    }
+
+    /// Closes the open Question about a Destination, if any, without an answer.
+    pub fn close_drift_question(
+        &self,
+        ws: i64,
+        destination: &str,
+        reason: &str,
+        now: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE drift_questions SET state = 'closed', settled_at = ?3, reason = ?4
+             WHERE workspace_id = ?1 AND destination = ?2 AND state = 'open'",
+            params![ws, destination, now, reason],
+        )?;
+        Ok(())
     }
 
     // ----- Questions -----
@@ -434,9 +676,11 @@ impl Store {
         Ok(rows)
     }
 
+    /// Open Questions about Items and about Structure Drift together.
     pub fn open_question_count(&self, ws: i64) -> Result<usize> {
         let n: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM questions WHERE workspace_id = ?1 AND state = 'open'",
+            "SELECT (SELECT COUNT(*) FROM questions WHERE workspace_id = ?1 AND state = 'open')
+                  + (SELECT COUNT(*) FROM drift_questions WHERE workspace_id = ?1 AND state = 'open')",
             params![ws],
             |r| r.get(0),
         )?;
@@ -656,6 +900,13 @@ fn structure_in(conn: &Connection, ws: i64) -> Result<Structure> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(Structure { destinations })
+}
+
+fn file_id_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileId> {
+    Ok(FileId {
+        dev: r.get::<_, i64>(0)? as u64,
+        ino: r.get::<_, i64>(1)? as u64,
+    })
 }
 
 fn ws_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkspaceRecord> {

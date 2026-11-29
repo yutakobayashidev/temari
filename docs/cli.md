@@ -8,8 +8,8 @@ A manual Run presents its Plan one Move Group at a time. For each Move Group the
 
 ## Answering Questions
 
-A command lists open Questions one at a time and offers the answers that fit each Question, plus "later", which leaves it open. Each answer is kept as soon as it is given, so stopping partway loses nothing.
+A command lists open Questions one at a time and offers the answers that fit each Question, plus "later", which leaves it open. Questions about Structure Drift come first, because resolving them changes where Held Items may go. Each answer is kept as soon as it is given, so stopping partway loses nothing.
 
 ## Learning about new Questions
 
-After an automatic Run that opens new Questions, Temari sends one desktop notification with the number of new Questions. The status command and the end of every manual Run also show how many Questions are open.
+After an automatic Run that opens new Questions, Temari sends one desktop notification with the number of new Questions. The status command and the end of every manual Run also show how many Questions are open, and list Destinations in Structure Drift.
