@@ -57,10 +57,7 @@ impl Fixture {
         let mut store = Store::open(&tmp.path().join("state")).unwrap();
         let ws = workspace::hand_over(&mut store, &root).unwrap();
         let structure = Structure {
-            destinations: vec![Destination {
-                name: "書類".into(),
-                description: "書類の説明".into(),
-            }],
+            destinations: vec![Destination::new("書類", "書類の説明")],
         };
         store.set_structure(ws.id, &structure).unwrap();
         Fixture {
@@ -310,10 +307,7 @@ fn accepting_a_structure_without_an_existing_destination_withdraws_the_permissio
     let mut fx = Fixture::organized();
     automatic::enable(&fx.store, &fx.ws).unwrap();
     let renamed = Structure {
-        destinations: vec![Destination {
-            name: "Papers".into(),
-            description: "書類の説明".into(),
-        }],
+        destinations: vec![Destination::new("Papers", "書類の説明")],
     };
     fx.store.set_structure(fx.ws.id, &renamed).unwrap();
     assert!(matches!(

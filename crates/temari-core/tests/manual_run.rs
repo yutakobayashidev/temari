@@ -42,10 +42,7 @@ fn structure() -> Structure {
     Structure {
         destinations: ["書類", "写真"]
             .into_iter()
-            .map(|n| Destination {
-                name: n.into(),
-                description: format!("{n}の説明"),
-            })
+            .map(|n| Destination::new(n, format!("{n}の説明")))
             .collect(),
     }
 }

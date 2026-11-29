@@ -50,10 +50,7 @@ const NOW: Readiness = Readiness {
 };
 
 fn destination(name: &str) -> Destination {
-    Destination {
-        name: name.into(),
-        description: format!("{name}の説明"),
-    }
+    Destination::new(name, format!("{name}の説明"))
 }
 
 fn structure(names: &[&str]) -> Structure {

@@ -59,10 +59,7 @@ fn fixture(files: &[&str]) -> Fixture {
         .set_structure(
             ws.id,
             &Structure {
-                destinations: vec![Destination {
-                    name: "書類".into(),
-                    description: "書類の説明".into(),
-                }],
+                destinations: vec![Destination::new("書類", "書類の説明")],
             },
         )
         .unwrap();

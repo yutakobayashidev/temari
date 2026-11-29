@@ -11,12 +11,13 @@ use temari_core::classify::{Classifier, propose};
 use temari_core::content;
 use temari_core::drift::{self, Drift, DriftKind, DriftOutcome};
 use temari_core::jev::Jev;
-use temari_core::plan::{HoldReason, PlannedMove, RunKind, make_plan};
+use temari_core::plan::{HoldReason, MoveGroup, PlannedMove, RunKind, make_plan};
 use temari_core::questions::{self, Outcome};
 use temari_core::run::{RunReport, apply, continue_run, recover, undo_move, undo_run};
 use temari_core::shell::quote as shell;
+use temari_core::split::{self, SplitProposal};
 use temari_core::store::{DriftQuestionRecord, MoveState, QuestionRecord, Store, WorkspaceRecord};
-use temari_core::structure::{Destination, Structure};
+use temari_core::structure::{Destination, Structure, Subdivision};
 use temari_core::workspace::{self, Readiness, State};
 
 #[derive(Parser)]
@@ -144,6 +145,30 @@ enum StructureCmd {
         #[arg(long)]
         description: String,
     },
+    /// Propose Subdivisions for a crowded Destination, as TOML to edit; or,
+    /// with `--accept`, accept them and move Items directly in the
+    /// Destination into them, Move Group by Move Group.
+    Split {
+        /// The Destination to split.
+        #[arg(required_unless_present = "accept", conflicts_with = "accept")]
+        destination: Option<String>,
+        /// A Subdivision of your own to offer, as "name: description".
+        /// Repeat for more.
+        #[arg(long = "candidate", value_name = "NAME: DESCRIPTION")]
+        candidates: Vec<String>,
+        /// Candidates need at least this many clearly fitting Items.
+        #[arg(long, default_value_t = temari_core::classify::SUBDIVISION_MIN_ITEMS)]
+        min_items: usize,
+        /// Accept the Subdivisions written in this file.
+        #[arg(long, value_name = "FILE")]
+        accept: Option<PathBuf>,
+        /// With `--accept`, show the Plan without moving anything.
+        #[arg(long, requires = "accept")]
+        dry_run: bool,
+        /// With `--accept`, approve every Move Group without asking.
+        #[arg(long, requires = "accept")]
+        yes: bool,
+    },
 }
 
 fn main() {
@@ -234,14 +259,48 @@ fn real_main() -> Result<()> {
             action: StructureCmd::Add { name, description },
         } => {
             let ws = workspace::open(&store, &cli.workspace)?;
-            store.add_destination(
-                ws.id,
-                Destination {
-                    name: name.clone(),
-                    description,
-                },
-            )?;
+            store.add_destination(ws.id, Destination::new(name.clone(), description))?;
             println!("Added {name}. The next Run classifies Held Items again.");
+        }
+        Cmd::Structure {
+            action:
+                StructureCmd::Split {
+                    destination,
+                    candidates,
+                    min_items,
+                    accept,
+                    dry_run,
+                    yes,
+                },
+        } => {
+            let ws = workspace::open(&store, &cli.workspace)?;
+            match (destination, accept) {
+                (_, Some(file)) => {
+                    let proposal = SplitProposal::from_toml(&std::fs::read_to_string(&file)?)?;
+                    split::accept(&mut store, &ws, &proposal)?;
+                    println!(
+                        "Accepted {} Subdivisions for {}.",
+                        proposal.subdivisions.len(),
+                        proposal.destination
+                    );
+                    split_existing(
+                        &store,
+                        &ws,
+                        &Jev::from_env()?,
+                        &proposal.destination,
+                        dry_run,
+                        yes,
+                    )?;
+                }
+                (Some(destination), None) => {
+                    let own = candidates
+                        .iter()
+                        .map(|c| parse_candidate(c))
+                        .collect::<Result<Vec<_>>>()?;
+                    propose_split(&store, &ws, &destination, own, min_items)?;
+                }
+                (None, None) => unreachable!("clap requires a Destination or --accept"),
+            }
         }
         Cmd::Exclude { name } => {
             let ws = workspace::open(&store, &cli.workspace)?;
@@ -311,6 +370,7 @@ fn real_main() -> Result<()> {
             };
             let jev = Jev::from_env()?;
             run(&store, &ws, &jev, readiness, dry_run, yes)?;
+            print_crowded(&store, &ws)?;
         }
         Cmd::Undo {
             move_: Some(id), ..
@@ -352,7 +412,13 @@ fn real_main() -> Result<()> {
                 "Destinations: {}",
                 s.destinations
                     .iter()
-                    .map(|d| d.name.as_str())
+                    .map(|d| if d.subdivisions.is_empty() {
+                        d.name.clone()
+                    } else {
+                        let subs: Vec<&str> =
+                            d.subdivisions.iter().map(|x| x.name.as_str()).collect();
+                        format!("{} ({})", d.name, subs.join(", "))
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             );
@@ -409,6 +475,7 @@ fn real_main() -> Result<()> {
                 }
             }
             print_open_questions(&store, &ws)?;
+            print_crowded(&store, &ws)?;
         }
         Cmd::Auto {
             action: AutoCmd::Enable,
@@ -626,7 +693,7 @@ fn answer_one(
                 let Some(description) = ask_line("Describe what belongs there: ")? else {
                     return Ok(None);
                 };
-                let d = Destination { name, description };
+                let d = Destination::new(name, description);
                 match questions::add_destination_and_move(store, ws, q, d, readiness) {
                     Ok(outcome) => return Ok(Some(Some(outcome))),
                     // An invalid or duplicate name; ask again.
@@ -648,12 +715,7 @@ fn run(
     yes: bool,
 ) -> Result<()> {
     let plan = make_plan(store, ws, classifier, RunKind::Manual, readiness)?;
-    let order: Vec<String> = store
-        .structure(ws.id)?
-        .destinations
-        .into_iter()
-        .map(|d| d.name)
-        .collect();
+    let order = store.structure(ws.id)?.places();
     let by_content = plan.moves.iter().filter(|m| m.by_content).count();
     println!(
         "Plan: {} moves{}, {} held, {} waiting, {} moved back, {} excluded.",
@@ -668,39 +730,7 @@ fn run(
         plan.moved_back.len(),
         plan.excluded.len()
     );
-    let mut approved: Vec<PlannedMove> = Vec::new();
-    for group in plan.groups(&order) {
-        println!("\n{} — {} Items", group.destination, group.moves.len());
-        for m in group.moves.iter().take(5) {
-            if m.by_content {
-                println!("  {} {CONTENT_MARK}", m.item.name);
-            } else {
-                println!("  {}", m.item.name);
-            }
-        }
-        if group.moves.len() > 5 {
-            println!("  … and {} more", group.moves.len() - 5);
-        }
-        if dry_run {
-            continue;
-        }
-        let mut moves: Vec<PlannedMove> = group.moves.iter().map(|m| (*m).clone()).collect();
-        loop {
-            if yes {
-                approved.extend(moves);
-                break;
-            }
-            match ask("[a]pprove, [d]ecline, [i]nspect? ")?.as_str() {
-                "a" => {
-                    approved.extend(moves);
-                    break;
-                }
-                "d" => break,
-                "i" => moves = inspect(moves)?,
-                _ => continue,
-            }
-        }
-    }
+    let approved = approve(plan.groups(&order), dry_run, yes)?;
     let unclear: Vec<&str> = plan
         .held
         .iter()
@@ -733,6 +763,141 @@ fn run(
     println!("\nMoving {} Items.", approved.len());
     let report = apply(store, ws, &approved, &stop)?;
     print_report(store, ws, &report)
+}
+
+/// Shows each Move Group and asks whether to approve it. Returns the
+/// approved moves; none with `dry_run`.
+fn approve(groups: Vec<MoveGroup<'_>>, dry_run: bool, yes: bool) -> Result<Vec<PlannedMove>> {
+    let mut approved: Vec<PlannedMove> = Vec::new();
+    for group in groups {
+        println!("\n{} — {} Items", group.destination, group.moves.len());
+        for m in group.moves.iter().take(5) {
+            if m.by_content {
+                println!("  {} {CONTENT_MARK}", m.item.file_name());
+            } else {
+                println!("  {}", m.item.file_name());
+            }
+        }
+        if group.moves.len() > 5 {
+            println!("  … and {} more", group.moves.len() - 5);
+        }
+        if dry_run {
+            continue;
+        }
+        let mut moves: Vec<PlannedMove> = group.moves.iter().map(|m| (*m).clone()).collect();
+        loop {
+            if yes {
+                approved.extend(moves);
+                break;
+            }
+            match ask("[a]pprove, [d]ecline, [i]nspect? ")?.as_str() {
+                "a" => {
+                    approved.extend(moves);
+                    break;
+                }
+                "d" => break,
+                "i" => moves = inspect(moves)?,
+                _ => continue,
+            }
+        }
+    }
+    Ok(approved)
+}
+
+/// Prints a Subdivision proposal for `destination` as TOML.
+fn propose_split(
+    store: &Store,
+    ws: &WorkspaceRecord,
+    destination: &str,
+    own: Vec<Subdivision>,
+    min_items: usize,
+) -> Result<()> {
+    let structure = store.structure(ws.id)?;
+    let Some(d) = structure.get(destination) else {
+        bail!("there is no Destination named {destination:?}");
+    };
+    let candidates = split::candidates(d, own);
+    if candidates.is_empty() {
+        bail!(
+            "there are no candidates for {destination:?}; offer your own with \
+             --candidate \"name: description\""
+        );
+    }
+    let jev = Jev::from_env()?;
+    let n = split::direct_items(store, ws, d)?.len();
+    eprintln!(
+        "Asking Jev which of {} candidates fits each of {n} Items in {destination}…",
+        candidates.len()
+    );
+    let p = split::propose(store, ws, &jev, destination, &candidates, min_items)?;
+    if p.subdivisions.len() == d.subdivisions.len() {
+        bail!(
+            "no candidate fits at least {min_items} Items in {destination:?}; offer your own \
+             with --candidate \"name: description\", or write the Subdivisions by hand"
+        );
+    }
+    print!("{}", p.to_toml()?);
+    eprintln!(
+        "Edit it, then `temari -w {} structure split --accept <file>`.",
+        shell(&ws.path)
+    );
+    Ok(())
+}
+
+/// Makes the Plan that moves Items directly in `destination` into its
+/// Subdivisions, asks for approval Move Group by Move Group, and applies it.
+fn split_existing(
+    store: &Store,
+    ws: &WorkspaceRecord,
+    classifier: &dyn Classifier,
+    destination: &str,
+    dry_run: bool,
+    yes: bool,
+) -> Result<()> {
+    let plan = split::make_plan(store, ws, classifier, destination)?;
+    let order = store.structure(ws.id)?.places();
+    println!(
+        "Plan: {} moves into Subdivisions, {} stay directly in {destination}.",
+        plan.moves.len(),
+        plan.staying.len()
+    );
+    let approved = approve(plan.groups(&order), dry_run, yes)?;
+    if dry_run || approved.is_empty() {
+        println!("\nNothing moved.");
+        return Ok(());
+    }
+    let stop = stop_on_ctrl_c()?;
+    println!("\nMoving {} Items.", approved.len());
+    let report = split::apply(store, ws, &approved, &stop)?;
+    print_report(store, ws, &report)
+}
+
+/// "name: description" into a Subdivision; a bare name is its own description.
+fn parse_candidate(text: &str) -> Result<Subdivision> {
+    let text = text.trim();
+    let name = text.split_once(':').map_or(text, |(n, _)| n).trim();
+    if name.is_empty() {
+        bail!("a candidate needs a name: {text:?}");
+    }
+    Ok(Subdivision::new(name, text))
+}
+
+/// One line naming Destinations with more than 25 Items directly in them.
+fn print_crowded(store: &Store, ws: &WorkspaceRecord) -> Result<()> {
+    let crowded = split::crowded(store, ws)?;
+    if crowded.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<String> = crowded
+        .iter()
+        .map(|(name, n)| format!("{name} ({n} Items)"))
+        .collect();
+    println!(
+        "Crowded: {}; propose Subdivisions with `temari -w {} structure split <Destination>`.",
+        list.join(", "),
+        shell(&ws.path)
+    );
+    Ok(())
 }
 
 /// Runs Automatic Organization for one Workspace, or for every Workspace when

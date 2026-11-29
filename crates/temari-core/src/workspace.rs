@@ -42,7 +42,8 @@ pub enum State {
 
 #[derive(Clone, Debug)]
 pub struct ScannedItem {
-    /// Name directly under the Workspace.
+    /// Path relative to the Workspace: a name directly under it, or for an
+    /// Item in the Library, a path inside a Destination.
     pub name: String,
     pub file: FileId,
     pub stamp: Stamp,
@@ -51,17 +52,23 @@ pub struct ScannedItem {
 }
 
 impl ScannedItem {
+    /// The Item's own name, without the folders it is in.
+    pub fn file_name(&self) -> &str {
+        self.name.rsplit('/').next().unwrap_or(&self.name)
+    }
+
     pub fn facts(&self) -> ItemFacts {
+        let name = self.file_name();
         let extension = if self.is_dir {
             String::new()
         } else {
-            Path::new(&self.name)
+            Path::new(name)
                 .extension()
                 .map(|e| e.to_string_lossy().to_lowercase())
                 .unwrap_or_default()
         };
         ItemFacts {
-            name: self.name.clone(),
+            name: name.to_string(),
             extension,
             size: self.stamp.size,
             modified: time::date(self.stamp.mtime_ns.div_euclid(1_000_000_000)),
@@ -269,7 +276,7 @@ pub fn reconnect(store: &mut Store, r: Reconnection) -> Result<WorkspaceRecord> 
 
 /// Translates Exclusions by name: an Item excluded in the old folder is
 /// excluded in the new one if an entry of the same name is there.
-fn carry_exclusions(store: &Store, ws: &WorkspaceRecord, path: &PathBuf) -> Result<Vec<FileId>> {
+fn carry_exclusions(store: &Store, ws: &WorkspaceRecord, path: &Path) -> Result<Vec<FileId>> {
     let excluded = store.exclusions(ws.id)?;
     let new_entries = top_level(path)?;
     let mut carried = Vec::new();
@@ -390,7 +397,9 @@ fn is_moved_back(store: &Store, ws: &WorkspaceRecord, name: &str, file: FileId) 
     Ok(moves.iter().any(|m| m.fingerprint == Some(fp)))
 }
 
-fn top_level(path: &PathBuf) -> Result<Vec<(String, fs::Metadata)>> {
+/// Entries directly in `path` that Temari may treat as Items: not hidden,
+/// not symbolic links, and named in UTF-8.
+pub(crate) fn top_level(path: &Path) -> Result<Vec<(String, fs::Metadata)>> {
     let mut out = Vec::new();
     for entry in fs::read_dir(path)? {
         let entry = entry?;

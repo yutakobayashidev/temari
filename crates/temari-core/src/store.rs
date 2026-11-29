@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::identity::{FileId, Stamp};
-use crate::structure::{Destination, Structure};
+use crate::structure::{Destination, Structure, Subdivision, place, split_place};
 
 /// The state directory: `$TEMARI_STATE_DIR`, else `$XDG_STATE_HOME/temari` on
 /// Linux or `~/Library/Application Support/temari` on macOS.
@@ -197,6 +197,14 @@ CREATE TABLE IF NOT EXISTS destinations (
   name TEXT NOT NULL,
   description TEXT NOT NULL,
   PRIMARY KEY (workspace_id, name)
+);
+CREATE TABLE IF NOT EXISTS subdivisions (
+  workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
+  destination TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL,
+  PRIMARY KEY (workspace_id, destination, name)
 );
 CREATE TABLE IF NOT EXISTS exclusions (
   workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
@@ -631,35 +639,27 @@ impl Store {
     pub fn set_structure(&mut self, ws: i64, s: &Structure) -> Result<()> {
         s.validate()?;
         let tx = self.conn.transaction()?;
-        let dropped: Vec<String> = structure_in(&tx, ws)?
-            .destinations
-            .into_iter()
-            .filter(|d| s.get(&d.name).is_none())
-            .map(|d| d.name)
-            .collect();
-        if !dropped.is_empty() {
-            withdraw_automatic_in(
-                &tx,
-                ws,
-                &format!("the Structure no longer has {}", dropped.join(", ")),
-                true,
-            )?;
-        }
-        tx.execute(
-            "DELETE FROM destinations WHERE workspace_id = ?1",
-            params![ws],
-        )?;
-        for (i, d) in s.destinations.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO destinations (workspace_id, position, name, description) VALUES (?1, ?2, ?3, ?4)",
-                params![ws, i as i64, d.name, d.description],
-            )?;
-        }
-        tx.execute(
-            "DELETE FROM destination_folders WHERE workspace_id = ?1
-               AND name NOT IN (SELECT name FROM destinations WHERE workspace_id = ?1)",
-            params![ws],
-        )?;
+        replace_structure_in(&tx, ws, s)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Replaces the Subdivisions of one Destination (ADR 0011). The Structure
+    /// is left as it was if the result is invalid.
+    pub fn set_subdivisions(
+        &mut self,
+        ws: i64,
+        destination: &str,
+        subdivisions: Vec<Subdivision>,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let mut s = structure_in(&tx, ws)?;
+        let Some(d) = s.destinations.iter_mut().find(|d| d.name == destination) else {
+            bail!("there is no Destination named {destination:?}");
+        };
+        d.subdivisions = subdivisions;
+        s.validate()?;
+        replace_structure_in(&tx, ws, &s)?;
         tx.commit()?;
         Ok(())
     }
@@ -680,6 +680,7 @@ impl Store {
              VALUES (?1, (SELECT COALESCE(MAX(position), -1) + 1 FROM destinations WHERE workspace_id = ?1), ?2, ?3)",
             params![ws, d.name, d.description],
         )?;
+        insert_subdivisions_in(&tx, ws, d)?;
         tx.commit()?;
         Ok(())
     }
@@ -688,70 +689,96 @@ impl Store {
         structure_in(&self.conn, ws)
     }
 
-    /// Renames a Destination, and rewrites the records of moves into it and
-    /// of folders made for it, so Undo finds Items under the new name. The
-    /// Structure is left as it was if the new name is invalid.
+    /// Renames a Destination, or a Subdivision when `old` is a place
+    /// ("Destination/Subdivision"), and rewrites the records of moves into it
+    /// and of folders made for it, so Undo finds Items under the new name.
+    /// The Structure is left as it was if the new name is invalid.
     pub fn rename_destination(&mut self, ws: i64, old: &str, new: &str) -> Result<()> {
         let tx = self.conn.transaction()?;
         let mut s = structure_in(&tx, ws)?;
-        let Some(d) = s.destinations.iter_mut().find(|d| d.name == old) else {
-            bail!("there is no Destination named {old:?}");
+        let (dest, sub) = split_place(old);
+        let Some(d) = s.destinations.iter_mut().find(|d| d.name == dest) else {
+            bail!("there is no Destination named {dest:?}");
         };
-        d.name = new.to_string();
+        let new_place = match sub {
+            None => {
+                d.name = new.to_string();
+                new.to_string()
+            }
+            Some(sub) => {
+                let Some(x) = d.subdivisions.iter_mut().find(|x| x.name == sub) else {
+                    bail!("there is no Subdivision named {sub:?} in {dest:?}");
+                };
+                x.name = new.to_string();
+                place(dest, new)
+            }
+        };
         s.validate()?;
-        tx.execute(
-            "UPDATE destinations SET name = ?3 WHERE workspace_id = ?1 AND name = ?2",
-            params![ws, old, new],
-        )?;
+        match sub {
+            None => {
+                tx.execute(
+                    "UPDATE destinations SET name = ?3 WHERE workspace_id = ?1 AND name = ?2",
+                    params![ws, old, new],
+                )?;
+                tx.execute(
+                    "UPDATE subdivisions SET destination = ?3 WHERE workspace_id = ?1 AND destination = ?2",
+                    params![ws, old, new],
+                )?;
+            }
+            Some(sub) => {
+                tx.execute(
+                    "UPDATE subdivisions SET name = ?4
+                     WHERE workspace_id = ?1 AND destination = ?2 AND name = ?3",
+                    params![ws, dest, sub, new],
+                )?;
+            }
+        }
+        let what = if sub.is_some() {
+            "Subdivision"
+        } else {
+            "Destination"
+        };
         withdraw_automatic_in(
             &tx,
             ws,
-            &format!("Destination {old:?} was renamed to {new:?}"),
+            &format!("{what} {old:?} was renamed to {new_place:?}"),
             true,
         )?;
-        tx.execute(
-            "UPDATE destination_folders SET name = ?3 WHERE workspace_id = ?1 AND name = ?2",
-            params![ws, old, new],
-        )?;
-        let library: String = tx.query_row(
-            "SELECT library FROM workspaces WHERE id = ?1",
-            params![ws],
-            |r| r.get(0),
-        )?;
-        let (old_dir, new_dir) = (format!("{library}/{old}"), format!("{library}/{new}"));
-        let runs = "run_id IN (SELECT id FROM runs WHERE workspace_id = ?1)";
-        tx.execute(
-            &format!(
-                "UPDATE moves SET destination = ?3, dst = ?5 || substr(dst, length(?4) + 1)
-                 WHERE {runs} AND destination = ?2 AND substr(dst, 1, length(?4) + 1) = ?4 || '/'"
-            ),
-            params![ws, old, new, old_dir, new_dir],
-        )?;
-        tx.execute(
-            &format!(
-                "UPDATE run_dirs SET path = ?3 || substr(path, length(?2) + 1)
-                 WHERE {runs} AND (path = ?2 OR substr(path, 1, length(?2) + 1) = ?2 || '/')"
-            ),
-            params![ws, old_dir, new_dir],
-        )?;
+        rewrite_place_in(&tx, ws, old, &new_place)?;
         tx.commit()?;
         Ok(())
     }
 
-    /// Removes a Destination from the Structure and forgets its folder. The
-    /// folder and the Items in it are left on disk.
+    /// Removes a Destination, with its Subdivisions, or a single Subdivision
+    /// when `name` is a place, from the Structure and forgets their folders.
+    /// The folders and the Items in them are left on disk.
     pub fn remove_destination(&mut self, ws: i64, name: &str) -> Result<()> {
         let tx = self.conn.transaction()?;
-        let n = tx.execute(
-            "DELETE FROM destinations WHERE workspace_id = ?1 AND name = ?2",
-            params![ws, name],
-        )?;
+        let n = match split_place(name) {
+            (dest, None) => {
+                tx.execute(
+                    "DELETE FROM subdivisions WHERE workspace_id = ?1 AND destination = ?2",
+                    params![ws, dest],
+                )?;
+                tx.execute(
+                    "DELETE FROM destinations WHERE workspace_id = ?1 AND name = ?2",
+                    params![ws, dest],
+                )?
+            }
+            (dest, Some(sub)) => tx.execute(
+                "DELETE FROM subdivisions WHERE workspace_id = ?1 AND destination = ?2 AND name = ?3",
+                params![ws, dest, sub],
+            )?,
+        };
         if n == 0 {
-            bail!("there is no Destination named {name:?}");
+            bail!("there is no Destination or Subdivision named {name:?}");
         }
-        withdraw_automatic_in(&tx, ws, &format!("Destination {name:?} was removed"), true)?;
+        withdraw_automatic_in(&tx, ws, &format!("{name:?} was removed"), true)?;
         tx.execute(
-            "DELETE FROM destination_folders WHERE workspace_id = ?1 AND name = ?2",
+            &format!(
+                "DELETE FROM destination_folders WHERE workspace_id = ?1 AND {}",
+                within("name")
+            ),
             params![ws, name],
         )?;
         tx.commit()?;
@@ -1229,15 +1256,142 @@ fn structure_in(conn: &Connection, ws: i64) -> Result<Structure> {
     let mut st = conn.prepare(
         "SELECT name, description FROM destinations WHERE workspace_id = ?1 ORDER BY position",
     )?;
-    let destinations = st
+    let mut destinations = st
         .query_map(params![ws], |r| {
-            Ok(Destination {
-                name: r.get(0)?,
-                description: r.get(1)?,
-            })
+            Ok(Destination::new(
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+            ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut st = conn.prepare(
+        "SELECT name, description FROM subdivisions
+         WHERE workspace_id = ?1 AND destination = ?2 ORDER BY position",
+    )?;
+    for d in &mut destinations {
+        d.subdivisions = st
+            .query_map(params![ws, d.name], |r| {
+                Ok(Subdivision::new(
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+    }
     Ok(Structure { destinations })
+}
+
+/// SQL matching `column` against a place (?2) or any place inside it.
+fn within(column: &str) -> String {
+    format!("({column} = ?2 OR substr({column}, 1, length(?2) + 1) = ?2 || '/')")
+}
+
+/// Replaces the whole Structure, forgetting the folders of places it no
+/// longer has. Dropping a place withdraws Automatic Organization (ADR 0002).
+fn replace_structure_in(tx: &Connection, ws: i64, s: &Structure) -> Result<()> {
+    let places = s.places();
+    let dropped: Vec<String> = structure_in(tx, ws)?
+        .places()
+        .into_iter()
+        .filter(|p| !places.contains(p))
+        .collect();
+    if !dropped.is_empty() {
+        withdraw_automatic_in(
+            tx,
+            ws,
+            &format!("the Structure no longer has {}", dropped.join(", ")),
+            true,
+        )?;
+    }
+    tx.execute(
+        "DELETE FROM destinations WHERE workspace_id = ?1",
+        params![ws],
+    )?;
+    tx.execute(
+        "DELETE FROM subdivisions WHERE workspace_id = ?1",
+        params![ws],
+    )?;
+    for (i, d) in s.destinations.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO destinations (workspace_id, position, name, description) VALUES (?1, ?2, ?3, ?4)",
+            params![ws, i as i64, d.name, d.description],
+        )?;
+        insert_subdivisions_in(tx, ws, d)?;
+    }
+    let remembered: Vec<String> = tx
+        .prepare("SELECT name FROM destination_folders WHERE workspace_id = ?1")?
+        .query_map(params![ws], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for name in remembered.iter().filter(|n| !places.contains(n)) {
+        tx.execute(
+            "DELETE FROM destination_folders WHERE workspace_id = ?1 AND name = ?2",
+            params![ws, name],
+        )?;
+    }
+    Ok(())
+}
+
+fn insert_subdivisions_in(tx: &Connection, ws: i64, d: &Destination) -> Result<()> {
+    for (i, sub) in d.subdivisions.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO subdivisions (workspace_id, destination, position, name, description)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![ws, d.name, i as i64, sub.name, sub.description],
+        )?;
+    }
+    Ok(())
+}
+
+/// Rewrites the records naming `old` or a place inside it to name `new`:
+/// moves and their paths, folders Runs made, remembered folders, and open
+/// Questions about Structure Drift inside it.
+fn rewrite_place_in(tx: &Connection, ws: i64, old: &str, new: &str) -> Result<()> {
+    tx.execute(
+        &format!(
+            "UPDATE destination_folders SET name = ?3 || substr(name, length(?2) + 1)
+             WHERE workspace_id = ?1 AND {}",
+            within("name")
+        ),
+        params![ws, old, new],
+    )?;
+    tx.execute(
+        "UPDATE drift_questions SET destination = ?3 || substr(destination, length(?2) + 1)
+         WHERE workspace_id = ?1 AND state = 'open'
+           AND substr(destination, 1, length(?2) + 1) = ?2 || '/'",
+        params![ws, old, new],
+    )?;
+    let library: String = tx.query_row(
+        "SELECT library FROM workspaces WHERE id = ?1",
+        params![ws],
+        |r| r.get(0),
+    )?;
+    let (old_dir, new_dir) = (format!("{library}/{old}"), format!("{library}/{new}"));
+    let runs = "run_id IN (SELECT id FROM runs WHERE workspace_id = ?1)";
+    tx.execute(
+        &format!(
+            "UPDATE moves SET destination = ?3 || substr(destination, length(?2) + 1),
+                              dst = ?5 || substr(dst, length(?4) + 1)
+             WHERE {runs} AND {} AND substr(dst, 1, length(?4) + 1) = ?4 || '/'",
+            within("destination")
+        ),
+        params![ws, old, new, old_dir, new_dir],
+    )?;
+    // Moves out of the place, into one of its Subdivisions, return there.
+    tx.execute(
+        &format!(
+            "UPDATE moves SET src = ?3 || substr(src, length(?2) + 1)
+             WHERE {runs} AND substr(src, 1, length(?2) + 1) = ?2 || '/'"
+        ),
+        params![ws, old_dir, new_dir],
+    )?;
+    tx.execute(
+        &format!(
+            "UPDATE run_dirs SET path = ?3 || substr(path, length(?2) + 1)
+             WHERE {runs} AND (path = ?2 OR substr(path, 1, length(?2) + 1) = ?2 || '/')"
+        ),
+        params![ws, old_dir, new_dir],
+    )?;
+    Ok(())
 }
 
 fn maybe_file_id_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<FileId>> {
