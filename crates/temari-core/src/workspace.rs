@@ -161,6 +161,7 @@ pub fn scan(store: &Store, ws: &WorkspaceRecord, readiness: Readiness) -> Result
 /// the Workspace (ADR 0004). Returns `false` if it was already excluded.
 pub fn exclude(store: &Store, ws: &WorkspaceRecord, name: &str) -> Result<bool> {
     let file = item_named(store, ws, name)?;
+    store.close_question(ws.id, file, "the Item was excluded", now_secs())?;
     store.add_exclusion(ws.id, file)
 }
 

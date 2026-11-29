@@ -96,6 +96,37 @@ pub struct RunRecord {
     pub state: String,
 }
 
+/// An open Question about an Item.
+#[derive(Clone, Debug)]
+pub struct QuestionRecord {
+    pub id: i64,
+    pub file: FileId,
+    /// The Item's name directly under the Workspace when last seen.
+    pub name: String,
+    pub opened_at: i64,
+}
+
+/// The answer a user gave to a Question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// Moved to an existing Destination.
+    Move,
+    /// Never organize the Item (an Exclusion).
+    Exclude,
+    /// Moved to a Destination added for it.
+    NewDestination,
+}
+
+impl Answer {
+    fn as_str(self) -> &'static str {
+        match self {
+            Answer::Move => "move",
+            Answer::Exclude => "exclude",
+            Answer::NewDestination => "new_destination",
+        }
+    }
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS workspaces (
   id INTEGER PRIMARY KEY,
@@ -161,6 +192,22 @@ CREATE TABLE IF NOT EXISTS moves (
   fingerprint BLOB
 );
 CREATE INDEX IF NOT EXISTS moves_by_src ON moves(src);
+CREATE TABLE IF NOT EXISTS questions (
+  id INTEGER PRIMARY KEY,
+  workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
+  dev INTEGER NOT NULL,
+  ino INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  opened_at INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('open', 'answered', 'closed')),
+  answer TEXT CHECK (answer IN ('move', 'exclude', 'new_destination')),
+  destination TEXT,
+  run_id INTEGER REFERENCES runs(id),
+  settled_at INTEGER,
+  reason TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_question_per_item
+  ON questions(workspace_id, dev, ino) WHERE state = 'open';
 ";
 
 impl Store {
@@ -347,6 +394,86 @@ impl Store {
 
     pub fn structure(&self, ws: i64) -> Result<Structure> {
         structure_in(&self.conn, ws)
+    }
+
+    // ----- Questions -----
+
+    /// Opens a Question about an Item unless one is already open, and records
+    /// its current name. Returns `true` if a new Question was opened.
+    pub fn open_question(&self, ws: i64, id: FileId, name: &str, now: i64) -> Result<bool> {
+        let n = self.conn.execute(
+            "INSERT OR IGNORE INTO questions (workspace_id, dev, ino, name, opened_at, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'open')",
+            params![ws, id.dev as i64, id.ino as i64, name, now],
+        )?;
+        if n == 0 {
+            self.conn.execute(
+                "UPDATE questions SET name = ?4
+                 WHERE workspace_id = ?1 AND dev = ?2 AND ino = ?3 AND state = 'open'",
+                params![ws, id.dev as i64, id.ino as i64, name],
+            )?;
+        }
+        Ok(n > 0)
+    }
+
+    /// Open Questions, oldest first.
+    pub fn open_questions(&self, ws: i64) -> Result<Vec<QuestionRecord>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, dev, ino, name, opened_at FROM questions
+             WHERE workspace_id = ?1 AND state = 'open' ORDER BY id",
+        )?;
+        let rows = st
+            .query_map(params![ws], |r| {
+                Ok(QuestionRecord {
+                    id: r.get(0)?,
+                    file: FileId {
+                        dev: r.get::<_, i64>(1)? as u64,
+                        ino: r.get::<_, i64>(2)? as u64,
+                    },
+                    name: r.get(3)?,
+                    opened_at: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn open_question_count(&self, ws: i64) -> Result<usize> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM questions WHERE workspace_id = ?1 AND state = 'open'",
+            params![ws],
+            |r| r.get(0),
+        )?;
+        Ok(n as usize)
+    }
+
+    /// Keeps the user's answer to a Question. An answered Question is never
+    /// asked again.
+    pub fn answer_question(
+        &self,
+        question: i64,
+        answer: Answer,
+        destination: Option<&str>,
+        run: Option<i64>,
+        now: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE questions SET state = 'answered', answer = ?2, destination = ?3, run_id = ?4,
+               settled_at = ?5, reason = NULL
+             WHERE id = ?1",
+            params![question, answer.as_str(), destination, run, now],
+        )?;
+        Ok(())
+    }
+
+    /// Closes the open Question about an Item, if any, without an answer.
+    pub fn close_question(&self, ws: i64, id: FileId, reason: &str, now: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE questions SET state = 'closed', settled_at = ?4, reason = ?5
+             WHERE workspace_id = ?1 AND dev = ?2 AND ino = ?3 AND state = 'open'",
+            params![ws, id.dev as i64, id.ino as i64, now, reason],
+        )?;
+        Ok(())
     }
 
     // ----- Runs and moves -----

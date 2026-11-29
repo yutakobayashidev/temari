@@ -16,6 +16,7 @@ temari -w ~/Downloads structure accept structure.toml
 temari -w ~/Downloads run --dry-run          # see the Plan
 temari -w ~/Downloads run                    # approve each Move Group, then move
 temari -w ~/Downloads run --continue         # continue the latest Stopped Run
+temari -w ~/Downloads questions              # decide what to do with Held Items
 temari -w ~/Downloads undo                   # undo the latest Run
 temari -w ~/Downloads undo --move 12         # undo one move (ids are listed by status)
 temari -w ~/Downloads status
@@ -26,11 +27,13 @@ temari -w ~/Downloads structure add --name メモ --description "テキストの
 
 Held Items stay in place and are classified again on every Run, so a Destination added with `structure add` is offered to them on the next Run. Destinations can be added but not yet renamed or removed.
 
+Each Held Item gets one open Question. `questions` asks them one at a time: move the Item to a Destination, exclude it, add a Destination for it and move it there, or leave it for later. Each answer is kept as soon as it is given, and a move made from an answer is its own Run, so `undo` returns it; the Item is then held again and gets a new Question. A Question closes without an answer when its Item is moved, excluded, or leaves the Workspace. `status` and the end of every `run` show how many Questions are open.
+
 Folders that were already in the Workspace at handover are never touched. New files wait until they have been seen for a day and unchanged for ten minutes; `run --now` skips the wait. Organized Items go to `Temari Library/` inside the Workspace. Records live in `$XDG_STATE_HOME/temari` on Linux and `~/Library/Application Support/temari` on macOS, or in `$TEMARI_STATE_DIR`.
 
 Pressing Ctrl-C during the moves stops before the next move and leaves a Stopped Run. `run --continue` performs its remaining moves; an Item that changed or was excluded in the meantime becomes a Skipped Move.
 
-Not built yet: answering Questions about Held Items, renaming or removing Destinations, Automatic Organization, and Content Reading.
+Not built yet: renaming or removing Destinations, Automatic Organization, and Content Reading.
 
 ## Development
 

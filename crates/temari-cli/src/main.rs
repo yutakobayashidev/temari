@@ -9,8 +9,9 @@ use temari_core::catalog;
 use temari_core::classify::{Classifier, Thresholds, propose};
 use temari_core::jev::Jev;
 use temari_core::plan::{PlannedMove, make_plan};
+use temari_core::questions::{self, Outcome};
 use temari_core::run::{RunReport, apply, continue_run, recover, undo_move, undo_run};
-use temari_core::store::{MoveState, Store, WorkspaceRecord};
+use temari_core::store::{MoveState, QuestionRecord, Store, WorkspaceRecord};
 use temari_core::structure::{Destination, Structure};
 use temari_core::workspace::{self, Readiness, State};
 
@@ -65,7 +66,13 @@ enum Cmd {
         #[arg(long = "move")]
         move_: Option<i64>,
     },
-    /// Show the Workspace's Structure, Runs, and Items.
+    /// Answer open Questions about Held Items, one at a time.
+    Questions {
+        /// Allow moving Items that changed in the last ten minutes.
+        #[arg(long)]
+        now: bool,
+    },
+    /// Show the Workspace's Structure, Runs, Items, and open Questions.
     Status,
     /// Tell Temari never to organize an Item directly under the Workspace.
     Exclude { name: String },
@@ -185,8 +192,7 @@ fn real_main() -> Result<()> {
             }
             if continue_ {
                 let report = continue_run(&store, &ws, run_id, &stop_on_ctrl_c()?)?;
-                print_report(&ws, &report);
-                return Ok(());
+                return print_report(&store, &ws, &report);
             }
             let readiness = if now {
                 Readiness {
@@ -244,6 +250,7 @@ fn real_main() -> Result<()> {
                     .join(", ")
             );
             let items = workspace::scan(&store, &ws, Readiness::default())?;
+            questions::close_settled(&store, &ws, &items)?;
             let count = |st| items.iter().filter(|i| i.state == st).count();
             println!(
                 "Items: {} eligible, {} waiting, {} moved back, {} excluded",
@@ -275,9 +282,137 @@ fn real_main() -> Result<()> {
                     println!("  move {}: {} → {}", m.id, m.src, m.dst);
                 }
             }
+            print_open_questions(&store, &ws)?;
+        }
+        Cmd::Questions { now } => {
+            let ws = workspace::open(&store, &cli.workspace)?;
+            let readiness = Readiness {
+                // An Item with a Question was already eligible when it was held.
+                wait_secs: 0,
+                stable_secs: if now {
+                    0
+                } else {
+                    Readiness::default().stable_secs
+                },
+            };
+            answer_questions(&mut store, &ws, readiness)?;
         }
     }
     Ok(())
+}
+
+fn print_open_questions(store: &Store, ws: &WorkspaceRecord) -> Result<()> {
+    let n = store.open_question_count(ws.id)?;
+    if n == 0 {
+        println!("Open Questions: none.");
+    } else {
+        println!(
+            "Open Questions: {n}. Answer them with `temari -w {} questions`.",
+            shell(&ws.path)
+        );
+    }
+    Ok(())
+}
+
+/// Asks each open Question in turn. Every answer is kept as soon as it is
+/// given, so stopping partway (end of input or Ctrl-C) loses nothing.
+fn answer_questions(store: &mut Store, ws: &WorkspaceRecord, readiness: Readiness) -> Result<()> {
+    let open = questions::open(store, ws, readiness)?;
+    if open.is_empty() {
+        println!("No open Questions.");
+        return Ok(());
+    }
+    let total = open.len();
+    for (i, q) in open.iter().enumerate() {
+        println!(
+            "\n[{}/{total}] {} — no single Destination clearly fits it.",
+            i + 1,
+            q.name
+        );
+        let Some(outcome) = answer_one(store, ws, q, readiness)? else {
+            println!("\nStopped. Answers so far are kept.");
+            break;
+        };
+        match outcome {
+            None => println!("  Left open."),
+            Some(Outcome::Moved { run_id, dst }) => println!(
+                "  Moved to {dst}. Undo with `temari -w {} undo --run {run_id}`.",
+                shell(&ws.path)
+            ),
+            Some(Outcome::Excluded) => println!("  Excluded. Temari will not organize it."),
+            Some(Outcome::NotMoved(why)) => {
+                println!("  Not moved ({why}); the Question stays open.")
+            }
+            Some(Outcome::Closed(why)) => println!("  Closed without an answer: {why}."),
+        }
+    }
+    println!();
+    print_open_questions(store, ws)
+}
+
+/// Asks one Question. `None` means input ended; `Some(None)` means "later".
+fn answer_one(
+    store: &mut Store,
+    ws: &WorkspaceRecord,
+    q: &QuestionRecord,
+    readiness: Readiness,
+) -> Result<Option<Option<Outcome>>> {
+    loop {
+        let Some(choice) = ask_line(
+            "[m]ove to a Destination, [e]xclude for good, [n]ew Destination for it, [l]ater? ",
+        )?
+        else {
+            return Ok(None);
+        };
+        match choice.to_lowercase().as_str() {
+            "m" => {
+                let names: Vec<String> = store
+                    .structure(ws.id)?
+                    .destinations
+                    .into_iter()
+                    .map(|d| d.name)
+                    .collect();
+                for (n, name) in names.iter().enumerate() {
+                    println!("  {}. {name}", n + 1);
+                }
+                let Some(pick) = ask_line("Destination number (empty to go back): ")? else {
+                    return Ok(None);
+                };
+                if pick.is_empty() {
+                    continue;
+                }
+                let Some(name) = pick
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|n| names.get(n))
+                else {
+                    println!("  No Destination numbered {pick}.");
+                    continue;
+                };
+                return Ok(Some(Some(questions::move_to(
+                    store, ws, q, name, readiness,
+                )?)));
+            }
+            "e" => return Ok(Some(Some(questions::exclude(store, ws, q)?))),
+            "n" => {
+                let Some(name) = ask_line("Name of the new Destination: ")? else {
+                    return Ok(None);
+                };
+                let Some(description) = ask_line("Describe what belongs there: ")? else {
+                    return Ok(None);
+                };
+                let d = Destination { name, description };
+                match questions::add_destination_and_move(store, ws, q, d, readiness) {
+                    Ok(outcome) => return Ok(Some(Some(outcome))),
+                    // An invalid or duplicate name; ask again.
+                    Err(e) => println!("  {e:#}"),
+                }
+            }
+            "l" => return Ok(Some(None)),
+            _ => {}
+        }
+    }
 }
 
 fn run(
@@ -340,19 +475,15 @@ fn run(
         if plan.held.len() > 10 {
             println!("  … and {} more", plan.held.len() - 10);
         }
-        println!(
-            "Add a Destination with `structure add` to classify them again, or `exclude` them."
-        );
     }
     if dry_run || approved.is_empty() {
         println!("\nNothing moved.");
-        return Ok(());
+        return print_open_questions(store, ws);
     }
     let stop = stop_on_ctrl_c()?;
     println!("\nMoving {} Items.", approved.len());
     let report = apply(store, ws, &approved, &stop)?;
-    print_report(ws, &report);
-    Ok(())
+    print_report(store, ws, &report)
 }
 
 /// Ctrl-C during the moves stops before the next move (a Stopped Run).
@@ -363,7 +494,7 @@ fn stop_on_ctrl_c() -> Result<impl Fn() -> bool> {
     Ok(|| STOP.load(Ordering::SeqCst))
 }
 
-fn print_report(ws: &WorkspaceRecord, report: &RunReport) {
+fn print_report(store: &Store, ws: &WorkspaceRecord, report: &RunReport) -> Result<()> {
     println!("\nRun {}: moved {} Items.", report.run_id, report.done);
     for (item, why) in &report.skipped {
         println!("  skipped {item}: {why}");
@@ -376,6 +507,7 @@ fn print_report(ws: &WorkspaceRecord, report: &RunReport) {
         );
     }
     println!("Undo with `temari -w {w} undo --run {}`.", report.run_id);
+    print_open_questions(store, ws)
 }
 
 /// Opens the moves in `$EDITOR`; deleting a line drops that move.
@@ -416,13 +548,22 @@ fn inspect(moves: Vec<PlannedMove>) -> Result<Vec<PlannedMove>> {
 }
 
 fn ask(prompt: &str) -> Result<String> {
+    match ask_line(prompt)? {
+        Some(line) => Ok(line.to_lowercase()),
+        None => bail!("input closed"),
+    }
+}
+
+/// Reads one trimmed line, or `None` at the end of input.
+fn ask_line(prompt: &str) -> Result<Option<String>> {
     print!("{prompt}");
     io::stdout().flush()?;
     let mut line = String::new();
     if io::stdin().lock().read_line(&mut line)? == 0 {
-        bail!("input closed");
+        println!();
+        return Ok(None);
     }
-    Ok(line.trim().to_lowercase())
+    Ok(Some(line.trim().to_string()))
 }
 
 fn shell(p: &Path) -> String {

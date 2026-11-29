@@ -29,9 +29,20 @@ pub fn apply(
     approved: &[PlannedMove],
     stop: &dyn Fn() -> bool,
 ) -> Result<RunReport> {
+    apply_as(store, ws, approved, stop, "manual")
+}
+
+/// Applies moves the way [`apply`] does, recording the Run as `kind`.
+pub(crate) fn apply_as(
+    store: &Store,
+    ws: &WorkspaceRecord,
+    approved: &[PlannedMove],
+    stop: &dyn Fn() -> bool,
+    kind: &str,
+) -> Result<RunReport> {
     let _lock = store.lock(ws)?;
     recover_locked(store, ws)?;
-    let run_id = store.begin_run(ws.id, "manual", now_secs())?;
+    let run_id = store.begin_run(ws.id, kind, now_secs())?;
     let planned: Vec<MoveRecord> = approved
         .iter()
         .map(|m| MoveRecord {
@@ -127,6 +138,7 @@ fn execute(
         match rename_noreplace(&src, &dst) {
             Ok(()) => {
                 store.set_move_state(rec.id, MoveState::Done, None)?;
+                store.close_question(ws.id, rec.file, "the Item was moved", now_secs())?;
                 report.done += 1;
             }
             Err(e) => {
