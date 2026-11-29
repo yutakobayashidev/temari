@@ -3,8 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use temari_core::classify::{Classifier, ItemFacts, Judgement, Thresholds};
-use temari_core::plan::make_plan;
+use temari_core::classify::{Classifier, ItemFacts, Judgement};
+use temari_core::plan::{RunKind, make_plan};
 use temari_core::run::{apply, continue_run, undo_move, undo_run};
 use temari_core::store::{MoveState, Store};
 use temari_core::structure::{Destination, Structure};
@@ -79,7 +79,7 @@ fn manual_run_moves_settled_items_holds_the_rest_and_undoes() {
     let ws = workspace::hand_over(&mut fx.store, &fx.root).unwrap();
     fx.store.set_structure(ws.id, &structure()).unwrap();
 
-    let plan = make_plan(&fx.store, &ws, &ByExtension, Thresholds::MANUAL, NOW).unwrap();
+    let plan = make_plan(&fx.store, &ws, &ByExtension, RunKind::Manual, NOW).unwrap();
     assert_eq!(plan.moves.len(), 2);
     assert_eq!(plan.held.len(), 1, "an unsettled name is held");
     assert_eq!(plan.held[0].item.name, "notes.xyz");
@@ -118,7 +118,7 @@ fn changed_items_become_skipped_moves() {
     let mut fx = fixture(&["invoice.pdf"]);
     let ws = workspace::hand_over(&mut fx.store, &fx.root).unwrap();
     fx.store.set_structure(ws.id, &structure()).unwrap();
-    let plan = make_plan(&fx.store, &ws, &ByExtension, Thresholds::MANUAL, NOW).unwrap();
+    let plan = make_plan(&fx.store, &ws, &ByExtension, RunKind::Manual, NOW).unwrap();
 
     fs::write(fx.root.join("invoice.pdf"), "edited after approval, longer").unwrap();
     let report = apply(&fx.store, &ws, &plan.moves, &|| false).unwrap();
@@ -132,7 +132,7 @@ fn a_stop_request_leaves_a_stopped_run() {
     let mut fx = fixture(&["invoice.pdf"]);
     let ws = workspace::hand_over(&mut fx.store, &fx.root).unwrap();
     fx.store.set_structure(ws.id, &structure()).unwrap();
-    let plan = make_plan(&fx.store, &ws, &ByExtension, Thresholds::MANUAL, NOW).unwrap();
+    let plan = make_plan(&fx.store, &ws, &ByExtension, RunKind::Manual, NOW).unwrap();
     let report = apply(&fx.store, &ws, &plan.moves, &|| true).unwrap();
     assert!(report.stopped);
     assert_eq!(report.done, 0);
@@ -144,7 +144,7 @@ fn items_returned_by_the_user_are_not_moved_again() {
     let mut fx = fixture(&["invoice.pdf", "scan.pdf"]);
     let ws = workspace::hand_over(&mut fx.store, &fx.root).unwrap();
     fx.store.set_structure(ws.id, &structure()).unwrap();
-    let plan = make_plan(&fx.store, &ws, &ByExtension, Thresholds::MANUAL, NOW).unwrap();
+    let plan = make_plan(&fx.store, &ws, &ByExtension, RunKind::Manual, NOW).unwrap();
     apply(&fx.store, &ws, &plan.moves, &|| false).unwrap();
 
     // The user moves one back, and returns an exact copy of the other.
@@ -157,7 +157,7 @@ fn items_returned_by_the_user_are_not_moved_again() {
         items.iter().all(|i| i.state == State::MovedBack),
         "{items:?}"
     );
-    let plan = make_plan(&fx.store, &ws, &ByExtension, Thresholds::MANUAL, NOW).unwrap();
+    let plan = make_plan(&fx.store, &ws, &ByExtension, RunKind::Manual, NOW).unwrap();
     assert!(plan.moves.is_empty());
 }
 
@@ -205,7 +205,7 @@ fn continuing_a_stopped_run_performs_only_the_remaining_moves() {
     let mut fx = fixture(&names);
     let ws = workspace::hand_over(&mut fx.store, &fx.root).unwrap();
     fx.store.set_structure(ws.id, &structure()).unwrap();
-    let plan = make_plan(&fx.store, &ws, &ByExtension, Thresholds::MANUAL, NOW).unwrap();
+    let plan = make_plan(&fx.store, &ws, &ByExtension, RunKind::Manual, NOW).unwrap();
     assert_eq!(plan.moves.len(), 5);
 
     let first = apply(&fx.store, &ws, &plan.moves, &stop_after(2)).unwrap();
@@ -241,7 +241,7 @@ fn items_changed_while_a_run_was_stopped_become_skipped_moves() {
     let mut fx = fixture(&["a.pdf", "b.pdf", "c.pdf"]);
     let ws = workspace::hand_over(&mut fx.store, &fx.root).unwrap();
     fx.store.set_structure(ws.id, &structure()).unwrap();
-    let plan = make_plan(&fx.store, &ws, &ByExtension, Thresholds::MANUAL, NOW).unwrap();
+    let plan = make_plan(&fx.store, &ws, &ByExtension, RunKind::Manual, NOW).unwrap();
     let first = apply(&fx.store, &ws, &plan.moves, &stop_after(1)).unwrap();
     assert_eq!(first.done, 1);
     let left: Vec<String> = fx
@@ -277,7 +277,7 @@ fn items_excluded_while_a_run_was_stopped_become_skipped_moves() {
     let mut fx = fixture(&["a.pdf", "b.pdf"]);
     let ws = workspace::hand_over(&mut fx.store, &fx.root).unwrap();
     fx.store.set_structure(ws.id, &structure()).unwrap();
-    let plan = make_plan(&fx.store, &ws, &ByExtension, Thresholds::MANUAL, NOW).unwrap();
+    let plan = make_plan(&fx.store, &ws, &ByExtension, RunKind::Manual, NOW).unwrap();
     let first = apply(&fx.store, &ws, &plan.moves, &stop_after(1)).unwrap();
     assert_eq!(first.done, 1);
     let left = fx
@@ -317,7 +317,7 @@ fn undoing_one_move_leaves_the_rest_of_its_run() {
     let mut fx = fixture(&["invoice.pdf", "scan.pdf", "trip.jpg"]);
     let ws = workspace::hand_over(&mut fx.store, &fx.root).unwrap();
     fx.store.set_structure(ws.id, &structure()).unwrap();
-    let plan = make_plan(&fx.store, &ws, &ByExtension, Thresholds::MANUAL, NOW).unwrap();
+    let plan = make_plan(&fx.store, &ws, &ByExtension, RunKind::Manual, NOW).unwrap();
     let report = apply(&fx.store, &ws, &plan.moves, &|| false).unwrap();
     assert_eq!(report.done, 3);
     let moves = fx.store.moves_of_run(report.run_id).unwrap();
@@ -355,7 +355,7 @@ fn undoing_a_stopped_run_drops_its_remaining_moves() {
     let mut fx = fixture(&["a.pdf", "b.pdf"]);
     let ws = workspace::hand_over(&mut fx.store, &fx.root).unwrap();
     fx.store.set_structure(ws.id, &structure()).unwrap();
-    let plan = make_plan(&fx.store, &ws, &ByExtension, Thresholds::MANUAL, NOW).unwrap();
+    let plan = make_plan(&fx.store, &ws, &ByExtension, RunKind::Manual, NOW).unwrap();
     let first = apply(&fx.store, &ws, &plan.moves, &stop_after(1)).unwrap();
     let undo = undo_run(&fx.store, &ws, first.run_id).unwrap();
     assert_eq!(undo.returned, 1);

@@ -2,9 +2,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use temari_core::classify::{Classifier, ItemFacts, Judgement, Thresholds};
+use temari_core::classify::{Classifier, ItemFacts, Judgement};
 use temari_core::drift::{self, Drift, DriftKind, DriftOutcome};
-use temari_core::plan::{HoldReason, Plan, PlannedMove, make_plan};
+use temari_core::plan::{HoldReason, Plan, PlannedMove, RunKind, make_plan};
 use temari_core::run::{apply, continue_run, undo_run};
 use temari_core::store::{DriftQuestionRecord, Store, WorkspaceRecord};
 use temari_core::structure::{Destination, Structure};
@@ -70,7 +70,7 @@ impl Fixture {
                 },
             )
             .unwrap();
-        let plan = make_plan(&store, &ws, &Fake, Thresholds::MANUAL, NOW).unwrap();
+        let plan = make_plan(&store, &ws, &Fake, RunKind::Manual, NOW).unwrap();
         let report = apply(&store, &ws, &plan.moves, &|| false).unwrap();
         assert_eq!(report.done, 1);
         fs::write(root.join("second.pdf"), "second").unwrap();
@@ -92,7 +92,7 @@ impl Fixture {
     }
 
     fn plan(&self) -> Plan {
-        make_plan(&self.store, &self.ws, &Fake, Thresholds::MANUAL, NOW).unwrap()
+        make_plan(&self.store, &self.ws, &Fake, RunKind::Manual, NOW).unwrap()
     }
 
     fn drift_questions(&self) -> Vec<(DriftQuestionRecord, Drift)> {
@@ -345,6 +345,7 @@ fn a_folder_renamed_to_another_destination_name_is_not_used_for_it() {
         item,
         destination: "写真".into(),
         dst: format!("{LIBRARY}/写真/photo.jpg"),
+        by_content: false,
     };
     let report = apply(&fx.store, &fx.ws, &[to_photos], &|| false).unwrap();
     assert_eq!(report.done, 0, "書類's folder does not take 写真's Items");

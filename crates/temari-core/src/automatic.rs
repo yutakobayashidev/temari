@@ -8,9 +8,9 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Result, bail};
 
-use crate::classify::{Classifier, Thresholds};
+use crate::classify::Classifier;
 use crate::drift;
-use crate::plan::make_plan;
+use crate::plan::{RunKind, make_plan};
 use crate::run::{RunReport, apply_locked, recover_locked};
 use crate::shell;
 use crate::store::{Store, WorkspaceRecord};
@@ -199,7 +199,7 @@ impl Notifier {
     }
 }
 
-/// Makes a Plan for `ws` with [`Thresholds::AUTOMATIC`] and applies it without
+/// Makes a Plan for `ws` as a [`RunKind::Automatic`] Run and applies it without
 /// approval, if Automatic Organization is on and no other Run holds the
 /// Workspace. The Run is recorded like a manual one. If it opens new
 /// Questions, `notifier` is used once; its failure does not fail the Run.
@@ -218,7 +218,7 @@ pub fn run(
     }
     recover_locked(store, ws)?;
     let before = open_question_ids(store, ws)?;
-    let plan = make_plan(store, ws, classifier, Thresholds::AUTOMATIC, readiness)?;
+    let plan = make_plan(store, ws, classifier, RunKind::Automatic, readiness)?;
     let new_questions = open_question_ids(store, ws)?.difference(&before).count();
     // Making the Plan detects Structure Drift, which withdraws the permission.
     let withdrawn = match permission(store, ws)? {

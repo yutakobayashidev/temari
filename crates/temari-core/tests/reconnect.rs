@@ -6,9 +6,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use temari_core::classify::{Classifier, ItemFacts, Judgement, Thresholds};
+use temari_core::classify::{Classifier, ItemFacts, Judgement};
 use temari_core::drift::{self, DriftKind, DriftOutcome};
-use temari_core::plan::make_plan;
+use temari_core::plan::{RunKind, make_plan};
 use temari_core::run::{apply, continue_run, undo_move, undo_run};
 use temari_core::store::{MoveState, Store, WorkspaceRecord};
 use temari_core::structure::{Destination, Structure};
@@ -73,7 +73,7 @@ fn fixture(files: &[&str]) -> Fixture {
 
 /// Organizes every eligible Item and returns the Run id.
 fn organize(store: &Store, ws: &WorkspaceRecord) -> i64 {
-    let plan = make_plan(store, ws, &AlwaysSure, Thresholds::MANUAL, NOW).unwrap();
+    let plan = make_plan(store, ws, &AlwaysSure, RunKind::Manual, NOW).unwrap();
     apply(store, ws, &plan.moves, &|| false).unwrap().run_id
 }
 
@@ -152,7 +152,7 @@ fn a_copied_workspace_keeps_its_structure_and_runs_after_reconnecting() {
 #[test]
 fn a_stopped_run_from_before_reconnecting_can_be_neither_continued_nor_undone() {
     let mut fx = fixture(&["invoice.pdf", "receipt.pdf"]);
-    let plan = make_plan(&fx.store, &fx.ws, &AlwaysSure, Thresholds::MANUAL, NOW).unwrap();
+    let plan = make_plan(&fx.store, &fx.ws, &AlwaysSure, RunKind::Manual, NOW).unwrap();
     let report = apply(&fx.store, &fx.ws, &plan.moves, &stop_after(1)).unwrap();
     assert!(report.stopped);
     let copy = fx.tmp.path().join("Copy");
@@ -320,7 +320,7 @@ fn a_destination_renamed_before_reconnecting_stays_in_drift() {
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].1.kind, DriftKind::Missing);
     fs::write(copy.join("receipt.pdf"), "receipt").unwrap();
-    let plan = make_plan(&fx.store, &ws, &AlwaysSure, Thresholds::MANUAL, NOW).unwrap();
+    let plan = make_plan(&fx.store, &ws, &AlwaysSure, RunKind::Manual, NOW).unwrap();
     assert!(plan.moves.is_empty());
     assert!(!copy.join("Temari Library/書類").exists());
 

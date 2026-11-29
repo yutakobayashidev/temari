@@ -3,9 +3,9 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use temari_core::automatic::{self, Notifier, Outcome};
-use temari_core::classify::{Classifier, ItemFacts, Judgement, SUBDIVISION_MIN_ITEMS, Thresholds};
+use temari_core::classify::{Classifier, ItemFacts, Judgement, SUBDIVISION_MIN_ITEMS};
 use temari_core::drift::{self, DriftKind, DriftOutcome};
-use temari_core::plan::{HoldReason, make_plan};
+use temari_core::plan::{HoldReason, RunKind, make_plan};
 use temari_core::run::{apply, undo_run};
 use temari_core::split::{self, SplitProposal};
 use temari_core::store::{Store, WorkspaceRecord};
@@ -113,7 +113,7 @@ impl Fixture {
     }
 
     fn manual_run(&self) -> usize {
-        let plan = make_plan(&self.store, &self.ws, &Fake, Thresholds::MANUAL, NOW).unwrap();
+        let plan = make_plan(&self.store, &self.ws, &Fake, RunKind::Manual, NOW).unwrap();
         apply(&self.store, &self.ws, &plan.moves, &|| false)
             .unwrap()
             .done
@@ -292,7 +292,7 @@ fn new_items_go_into_a_subdivision_or_directly_into_the_destination() {
     fx.add("inv-new.pdf");
     fx.add("misc.pdf");
     fx.add("note.txt");
-    let plan = make_plan(&fx.store, &fx.ws, &Fake, Thresholds::MANUAL, NOW).unwrap();
+    let plan = make_plan(&fx.store, &fx.ws, &Fake, RunKind::Manual, NOW).unwrap();
     let dst = |name: &str| {
         plan.moves
             .iter()
@@ -325,7 +325,7 @@ fn a_subdivision_folder_renamed_outside_temari_is_structure_drift() {
     let mut fx = Fixture::new();
     fx.accept(&[BILLS]);
     fx.add("inv-1.pdf");
-    let first = make_plan(&fx.store, &fx.ws, &Fake, Thresholds::MANUAL, NOW).unwrap();
+    let first = make_plan(&fx.store, &fx.ws, &Fake, RunKind::Manual, NOW).unwrap();
     let run = apply(&fx.store, &fx.ws, &first.moves, &|| false).unwrap();
     assert_eq!(run.done, 1);
 
@@ -338,7 +338,7 @@ fn a_subdivision_folder_renamed_outside_temari_is_structure_drift() {
 
     // Nothing moves into the drifted Subdivision meanwhile.
     fx.add("inv-2.pdf");
-    let plan = make_plan(&fx.store, &fx.ws, &Fake, Thresholds::MANUAL, NOW).unwrap();
+    let plan = make_plan(&fx.store, &fx.ws, &Fake, RunKind::Manual, NOW).unwrap();
     assert!(plan.moves.is_empty());
     assert_eq!(plan.held[0].reason, HoldReason::Drift);
 
@@ -359,7 +359,7 @@ fn a_renamed_destination_drifts_alone_and_carries_its_subdivisions() {
     let mut fx = Fixture::new();
     fx.accept(&[BILLS]);
     fx.add("inv-1.pdf");
-    let plan = make_plan(&fx.store, &fx.ws, &Fake, Thresholds::MANUAL, NOW).unwrap();
+    let plan = make_plan(&fx.store, &fx.ws, &Fake, RunKind::Manual, NOW).unwrap();
     let run = apply(&fx.store, &fx.ws, &plan.moves, &|| false).unwrap();
 
     fs::rename(fx.money(), fx.root.join(LIBRARY).join("家計")).unwrap();

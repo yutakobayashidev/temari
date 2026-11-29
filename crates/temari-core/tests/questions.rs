@@ -2,8 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use temari_core::classify::{Classifier, ItemFacts, Judgement, Thresholds};
-use temari_core::plan::make_plan;
+use temari_core::classify::{Classifier, ItemFacts, Judgement};
+use temari_core::plan::{RunKind, make_plan};
 use temari_core::questions::{self, Outcome};
 use temari_core::run::{apply, undo_run};
 use temari_core::store::{QuestionRecord, Store, WorkspaceRecord};
@@ -79,7 +79,7 @@ impl Fixture {
     }
 
     fn plan(&self) -> temari_core::plan::Plan {
-        make_plan(&self.store, &self.ws, &Fake, Thresholds::MANUAL, NOW).unwrap()
+        make_plan(&self.store, &self.ws, &Fake, RunKind::Manual, NOW).unwrap()
     }
 
     fn open(&self) -> Vec<QuestionRecord> {

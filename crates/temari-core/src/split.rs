@@ -219,6 +219,7 @@ pub fn make_plan(
                     item,
                     destination: p,
                     dst,
+                    by_content: false,
                 });
             }
             None => plan.staying.push(item),
