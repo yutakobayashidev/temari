@@ -115,7 +115,7 @@ fn a_copied_workspace_keeps_its_structure_and_runs_after_reconnecting() {
     let err = workspace::open(&fx.store, &copy).unwrap_err().to_string();
     assert!(err.contains("temari reconnect"), "{err}");
 
-    let r = workspace::prepare_reconnect(&fx.store, &copy, &fx.root).unwrap();
+    let r = workspace::prepare_reconnect(&fx.store, &copy, &fx.root, None).unwrap();
     assert_eq!(r.ws.path, fx.root.canonicalize().unwrap());
     assert_eq!((r.runs, r.moves_in_effect), (1, 1));
     assert!(r.old_folder_remains);
@@ -157,7 +157,7 @@ fn a_stopped_run_from_before_reconnecting_can_be_neither_continued_nor_undone() 
     assert!(report.stopped);
     let copy = fx.tmp.path().join("Copy");
     copy_tree(&fx.root, &copy);
-    let r = workspace::prepare_reconnect(&fx.store, &copy, &fx.root).unwrap();
+    let r = workspace::prepare_reconnect(&fx.store, &copy, &fx.root, None).unwrap();
     let ws = workspace::reconnect(&mut fx.store, r).unwrap();
 
     assert!(continue_run(&fx.store, &ws, None, &|| false).is_err());
@@ -185,7 +185,7 @@ fn identities_of_the_old_folder_do_not_make_items_moved_back_or_pre_existing() {
     organize(&fx.store, &fx.ws);
     let copy = fx.tmp.path().join("Copy");
     copy_tree(&fx.root, &copy);
-    let r = workspace::prepare_reconnect(&fx.store, &copy, &fx.root).unwrap();
+    let r = workspace::prepare_reconnect(&fx.store, &copy, &fx.root, None).unwrap();
     let ws = workspace::reconnect(&mut fx.store, r).unwrap();
 
     // Bring Items that keep identities recorded for the old folder into the
@@ -234,7 +234,7 @@ fn loose_files_wait_again_and_exclusions_carry_over_by_name() {
     let copy = fx.tmp.path().join("Copy");
     copy_tree(&fx.root, &copy);
 
-    let r = workspace::prepare_reconnect(&fx.store, &copy, &fx.root).unwrap();
+    let r = workspace::prepare_reconnect(&fx.store, &copy, &fx.root, None).unwrap();
     assert_eq!((r.exclusions, r.exclusions_carried), (1, 1));
     let ws = workspace::reconnect(&mut fx.store, r).unwrap();
 
@@ -255,7 +255,7 @@ fn exclusions_are_dropped_when_the_old_folder_is_gone() {
     copy_tree(&fx.root, &moved);
     fs::remove_dir_all(&fx.root).unwrap();
 
-    let r = workspace::prepare_reconnect(&fx.store, &moved, &fx.root).unwrap();
+    let r = workspace::prepare_reconnect(&fx.store, &moved, &fx.root, None).unwrap();
     assert!(!r.old_folder_remains);
     assert_eq!((r.exclusions, r.exclusions_carried), (1, 0));
     let ws = workspace::reconnect(&mut fx.store, r).unwrap();
@@ -269,11 +269,11 @@ fn reconnecting_needs_a_recorded_old_path_and_a_folder_that_is_not_a_workspace()
     let copy = fx.tmp.path().join("Copy");
     copy_tree(&fx.root, &copy);
 
-    let err = workspace::prepare_reconnect(&fx.store, &copy, &fx.tmp.path().join("Nowhere"))
+    let err = workspace::prepare_reconnect(&fx.store, &copy, &fx.tmp.path().join("Nowhere"), None)
         .unwrap_err()
         .to_string();
     assert!(err.contains("no Workspace was recorded"), "{err}");
-    let err = workspace::prepare_reconnect(&fx.store, &fx.root, &fx.root)
+    let err = workspace::prepare_reconnect(&fx.store, &fx.root, &fx.root, None)
         .unwrap_err()
         .to_string();
     assert!(err.contains("already a Workspace"), "{err}");
@@ -285,7 +285,7 @@ fn destination_folders_are_found_by_name_after_reconnecting() {
     organize(&fx.store, &fx.ws);
     let copy = fx.tmp.path().join("Copy");
     copy_tree(&fx.root, &copy);
-    let r = workspace::prepare_reconnect(&fx.store, &copy, &fx.root).unwrap();
+    let r = workspace::prepare_reconnect(&fx.store, &copy, &fx.root, None).unwrap();
     let ws = workspace::reconnect(&mut fx.store, r).unwrap();
 
     assert!(drift::detect(&fx.store, &ws).unwrap().is_empty());
@@ -312,7 +312,7 @@ fn a_destination_renamed_before_reconnecting_stays_in_drift() {
     assert_eq!(drift::open(&fx.store, &fx.ws).unwrap().len(), 1);
     let copy = fx.tmp.path().join("Copy");
     copy_tree(&fx.root, &copy);
-    let r = workspace::prepare_reconnect(&fx.store, &copy, &fx.root).unwrap();
+    let r = workspace::prepare_reconnect(&fx.store, &copy, &fx.root, None).unwrap();
     let ws = workspace::reconnect(&mut fx.store, r).unwrap();
 
     // The old identity is not searched for, and nothing makes the old name again.
@@ -335,6 +335,100 @@ fn a_destination_renamed_before_reconnecting_stays_in_drift() {
     assert!(copy.join("Temari Library/紙/invoice.pdf").exists());
 }
 
+/// Two Workspaces recorded at one path: A, moved away on the same disk and
+/// not opened since, and B, handed over at the path A left. Returns B and the
+/// folder A is in now.
+fn two_workspaces_at_one_path(fx: &mut Fixture) -> (WorkspaceRecord, PathBuf) {
+    let moved = fx.tmp.path().join("Moved");
+    fs::rename(&fx.root, &moved).unwrap();
+    fs::create_dir(&fx.root).unwrap();
+    let b = workspace::hand_over(&mut fx.store, &fx.root).unwrap();
+    let recorded = fx.store.workspaces_by_path(&b.path).unwrap();
+    assert_eq!(
+        recorded.iter().map(|w| w.id).collect::<Vec<_>>(),
+        [fx.ws.id, b.id]
+    );
+    (b, moved)
+}
+
+#[test]
+fn several_workspaces_recorded_at_the_old_path_are_listed_and_nothing_changes() {
+    let mut fx = fixture(&["invoice.pdf"]);
+    organize(&fx.store, &fx.ws);
+    let (b, moved) = two_workspaces_at_one_path(&mut fx);
+    let copy = fx.tmp.path().join("Copy");
+    copy_tree(&moved, &copy);
+
+    let err = workspace::prepare_reconnect(&fx.store, &copy, &fx.root, None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("2 Workspaces were recorded"), "{err}");
+    assert!(err.contains("--candidate"), "{err}");
+    let lines: Vec<&str> = err.lines().skip(1).collect();
+    assert_eq!(lines.len(), 2, "{err}");
+    assert!(lines[0].trim_start().starts_with("1. "), "{err}");
+    assert!(lines[0].contains("1 Run, last on"), "{err}");
+    assert!(lines[0].contains("書類"), "{err}");
+    assert!(!lines[0].contains("now is this Workspace"), "{err}");
+    assert!(lines[1].trim_start().starts_with("2. "), "{err}");
+    assert!(lines[1].contains("no Runs"), "{err}");
+    assert!(lines[1].contains("now is this Workspace"), "{err}");
+
+    // A number outside the list is refused the same way.
+    let err = workspace::prepare_reconnect(&fx.store, &copy, &fx.root, Some(3))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("choose one of them"), "{err}");
+
+    // Nothing was changed: both records stay at the path, and the copy is
+    // still not a Workspace.
+    let recorded = fx.store.workspaces_by_path(&b.path).unwrap();
+    assert_eq!(
+        recorded.iter().map(|w| w.id).collect::<Vec<_>>(),
+        [fx.ws.id, b.id]
+    );
+    assert!(workspace::open(&fx.store, &copy).is_err());
+    assert_eq!(workspace::open(&fx.store, &fx.root).unwrap().id, b.id);
+}
+
+#[test]
+fn a_chosen_candidate_is_the_only_workspace_reconnected() {
+    let mut fx = fixture(&["invoice.pdf"]);
+    let first = organize(&fx.store, &fx.ws);
+    let (b, moved) = two_workspaces_at_one_path(&mut fx);
+    let copy = fx.tmp.path().join("Copy");
+    copy_tree(&moved, &copy);
+
+    let r = workspace::prepare_reconnect(&fx.store, &copy, &fx.root, Some(1)).unwrap();
+    assert_eq!(r.ws.id, fx.ws.id);
+    assert_eq!((r.runs, r.moves_in_effect), (1, 1));
+    assert!(
+        !r.old_folder_remains,
+        "the folder at the old path is B, not A"
+    );
+    let ws = workspace::reconnect(&mut fx.store, r).unwrap();
+
+    assert_eq!(ws.id, fx.ws.id);
+    assert_eq!(workspace::open(&fx.store, &copy).unwrap().id, fx.ws.id);
+    let runs: Vec<i64> = fx.store.runs(ws.id).unwrap().iter().map(|r| r.id).collect();
+    assert_eq!(runs, [first]);
+
+    // B keeps its path, its identity, and its records.
+    let left = fx.store.workspaces_by_path(&b.path).unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, b.id);
+    assert_eq!(left[0].id_on_disk, b.id_on_disk);
+    assert_eq!(workspace::open(&fx.store, &fx.root).unwrap().id, b.id);
+    assert!(fx.store.runs(b.id).unwrap().is_empty());
+    assert!(fx.store.reconnected_after_run(b.id).unwrap().is_none());
+
+    // With one record left at the path, no candidate is needed.
+    let copy_b = fx.tmp.path().join("CopyB");
+    copy_tree(&fx.root, &copy_b);
+    let r = workspace::prepare_reconnect(&fx.store, &copy_b, &fx.root, None).unwrap();
+    assert_eq!(r.ws.id, b.id);
+}
+
 #[test]
 fn a_workspace_with_moves_is_not_reconnected_to_a_folder_without_a_library() {
     let fx = fixture(&["invoice.pdf"]);
@@ -344,7 +438,7 @@ fn a_workspace_with_moves_is_not_reconnected_to_a_folder_without_a_library() {
     fs::create_dir(unrelated.join("2026")).unwrap();
     fs::write(unrelated.join("beach.jpg"), "beach").unwrap();
 
-    let err = workspace::prepare_reconnect(&fx.store, &unrelated, &fx.root)
+    let err = workspace::prepare_reconnect(&fx.store, &unrelated, &fx.root, None)
         .unwrap_err()
         .to_string();
     assert!(err.contains("Temari Library"), "{err}");
@@ -365,7 +459,7 @@ fn a_workspace_without_moves_is_reconnected_to_a_folder_without_a_library() {
     fs::remove_dir_all(&fx.root).unwrap();
     assert!(!moved.join("Temari Library").exists());
 
-    let r = workspace::prepare_reconnect(&fx.store, &moved, &fx.root).unwrap();
+    let r = workspace::prepare_reconnect(&fx.store, &moved, &fx.root, None).unwrap();
     let ws = workspace::reconnect(&mut fx.store, r).unwrap();
     assert_eq!(ws.id, fx.ws.id);
     assert_eq!(workspace::open(&fx.store, &moved).unwrap().id, ws.id);
@@ -383,7 +477,7 @@ fn a_workspace_whose_moves_were_all_undone_needs_no_library() {
     let copy = fx.tmp.path().join("Copy");
     copy_tree(&fx.root, &copy);
 
-    let r = workspace::prepare_reconnect(&fx.store, &copy, &fx.root).unwrap();
+    let r = workspace::prepare_reconnect(&fx.store, &copy, &fx.root, None).unwrap();
     let ws = workspace::reconnect(&mut fx.store, r).unwrap();
     assert_eq!(ws.id, fx.ws.id);
 }

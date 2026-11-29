@@ -42,6 +42,10 @@ enum Cmd {
         /// The path the Workspace had before it was copied or moved.
         #[arg(long)]
         from: PathBuf,
+        /// Which of the Workspaces recorded at the old path to reconnect, by
+        /// the number listed when there is more than one.
+        #[arg(long, value_name = "NUMBER")]
+        candidate: Option<usize>,
         /// Reconnect without asking.
         #[arg(long)]
         yes: bool,
@@ -190,8 +194,13 @@ fn real_main() -> Result<()> {
                 shell(&ws.path)
             );
         }
-        Cmd::Reconnect { path, from, yes } => {
-            let r = workspace::prepare_reconnect(&store, &path, &from)?;
+        Cmd::Reconnect {
+            path,
+            from,
+            candidate,
+            yes,
+        } => {
+            let r = workspace::prepare_reconnect(&store, &path, &from, candidate)?;
             println!("Workspace recorded at {}", r.ws.path.display());
             println!(
                 "  {} Runs, {} moves in effect, {} Exclusions",
