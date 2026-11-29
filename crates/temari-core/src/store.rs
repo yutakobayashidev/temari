@@ -257,6 +257,10 @@ CREATE TABLE IF NOT EXISTS drift_questions (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_question_per_destination
   ON drift_questions(workspace_id, destination) WHERE state = 'open';
+CREATE TABLE IF NOT EXISTS content_reading (
+  workspace_id INTEGER PRIMARY KEY REFERENCES workspaces(id),
+  enabled_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS reconnections (
   id INTEGER PRIMARY KEY,
   workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
@@ -360,6 +364,32 @@ impl Store {
             params![path.to_string_lossy(), ws],
         )?;
         Ok(())
+    }
+
+    /// Allows or forbids Content Reading in a Workspace (ADR 0010). Returns
+    /// whether the setting changed.
+    pub fn set_content_reading(&self, ws: i64, enabled: bool, now: i64) -> Result<bool> {
+        let n = if enabled {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO content_reading (workspace_id, enabled_at) VALUES (?1, ?2)",
+                params![ws, now],
+            )?
+        } else {
+            self.conn.execute(
+                "DELETE FROM content_reading WHERE workspace_id = ?1",
+                params![ws],
+            )?
+        };
+        Ok(n > 0)
+    }
+
+    /// Whether the user allowed Content Reading in a Workspace.
+    pub fn content_reading(&self, ws: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM content_reading WHERE workspace_id = ?1)",
+            params![ws],
+            |r| r.get(0),
+        )?)
     }
 
     /// Every Exclusion of a Workspace.

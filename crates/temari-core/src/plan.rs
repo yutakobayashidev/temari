@@ -6,9 +6,11 @@ use std::path::Path;
 use anyhow::{Result, bail};
 
 use crate::classify::{Classifier, Judgement, Thresholds};
+use crate::content;
 use crate::drift;
 use crate::questions;
 use crate::store::{Store, WorkspaceRecord};
+use crate::structure::Structure;
 use crate::time::now_secs;
 use crate::workspace::{self, Readiness, ScannedItem, State};
 
@@ -18,6 +20,8 @@ pub struct PlannedMove {
     pub destination: String,
     /// Target path relative to the Workspace.
     pub dst: String,
+    /// The Destination was settled by Content Reading, not by the name alone.
+    pub by_content: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -74,13 +78,39 @@ impl Plan {
     }
 }
 
+/// Whether the user approves the Plan (manual) or not (automatic, ADR 0002).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunKind {
+    Manual,
+    Automatic,
+}
+
+impl RunKind {
+    pub fn thresholds(self) -> Thresholds {
+        match self {
+            RunKind::Manual => Thresholds::MANUAL,
+            RunKind::Automatic => Thresholds::AUTOMATIC,
+        }
+    }
+
+    /// Content Reading is used only where the user approves the Plan, until
+    /// an experiment calibrates it for automatic Runs (ADR 0010).
+    fn may_read_contents(self) -> bool {
+        self == RunKind::Manual
+    }
+}
+
+/// Makes the Plan for a Run. Each Eligible Item is classified by its name.
+/// In a manual Run in a Workspace that allows Content Reading, Items the name
+/// leaves unclear are classified again with an excerpt of their contents.
 pub fn make_plan(
     store: &Store,
     ws: &WorkspaceRecord,
     classifier: &dyn Classifier,
-    thresholds: Thresholds,
+    kind: RunKind,
     readiness: Readiness,
 ) -> Result<Plan> {
+    let thresholds = kind.thresholds();
     let structure = store.structure(ws.id)?;
     if structure.destinations.is_empty() {
         bail!("this Workspace has no accepted Structure yet");
@@ -107,9 +137,26 @@ pub fn make_plan(
     } else {
         classifier.judge_structure(&facts, &structure)?
     };
+    let mut judged: Vec<Judged> = eligible
+        .into_iter()
+        .zip(judgements)
+        .map(|(item, judgement)| Judged {
+            item,
+            judgement,
+            by_content: false,
+        })
+        .collect();
+    if kind.may_read_contents() && store.content_reading(ws.id)? {
+        read_contents(ws, classifier, &structure, thresholds, &mut judged)?;
+    }
     let mut taken = HashSet::new();
-    for (item, judgement) in eligible.into_iter().zip(judgements) {
-        let settled = thresholds.accepts(&judgement) && structure.get(&judgement.choice).is_some();
+    for Judged {
+        item,
+        judgement,
+        by_content,
+    } in judged
+    {
+        let settled = settles(thresholds, &structure, &judgement);
         if settled && drifted.contains(&judgement.choice) {
             plan.held.push(HeldItem {
                 item,
@@ -128,6 +175,7 @@ pub fn make_plan(
                 item,
                 destination: judgement.choice,
                 dst,
+                by_content,
             });
         } else {
             store.open_question(ws.id, item.file, &item.name, now_secs())?;
@@ -139,6 +187,50 @@ pub fn make_plan(
         }
     }
     Ok(plan)
+}
+
+struct Judged {
+    item: ScannedItem,
+    judgement: Judgement,
+    /// The judgement was made with an excerpt of the contents.
+    by_content: bool,
+}
+
+fn settles(thresholds: Thresholds, structure: &Structure, j: &Judgement) -> bool {
+    thresholds.accepts(j) && structure.get(&j.choice).is_some()
+}
+
+/// Classifies again, with an excerpt, each file whose name settled nothing
+/// (ADR 0010). Files with an empty excerpt keep their name-only judgement.
+fn read_contents(
+    ws: &WorkspaceRecord,
+    classifier: &dyn Classifier,
+    structure: &Structure,
+    thresholds: Thresholds,
+    judged: &mut [Judged],
+) -> Result<()> {
+    let mut asked = Vec::new();
+    let mut facts = Vec::new();
+    for (i, j) in judged.iter().enumerate() {
+        if j.item.is_dir || settles(thresholds, structure, &j.judgement) {
+            continue;
+        }
+        let mut f = j.item.facts();
+        f.excerpt = content::excerpt(&ws.path.join(&j.item.name), &f.extension);
+        if f.excerpt.is_some() {
+            asked.push(i);
+            facts.push(f);
+        }
+    }
+    if facts.is_empty() {
+        return Ok(());
+    }
+    let again = classifier.judge_structure(&facts, structure)?;
+    for (i, judgement) in asked.into_iter().zip(again) {
+        judged[i].judgement = judgement;
+        judged[i].by_content = true;
+    }
+    Ok(())
 }
 
 /// Picks `Library/Destination/name`, adding " (2)", " (3)", … before the

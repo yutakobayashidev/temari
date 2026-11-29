@@ -134,6 +134,7 @@ fn move_and_answer(
         item,
         destination: destination.to_string(),
         dst: dst.clone(),
+        by_content: false,
     };
     let report = apply_as(store, ws, &[planned], &|| false, RUN_KIND)?;
     if report.done == 1 {
