@@ -13,4 +13,5 @@
 *.pem
 
 # Third-party papers collected for literature notes
-/docs/surveyor/incoming/
+/docs/surveyor/incoming/*
+!/docs/surveyor/incoming/*.bib
