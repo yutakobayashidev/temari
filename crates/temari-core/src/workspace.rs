@@ -36,6 +36,8 @@ pub enum State {
     Waiting,
     Eligible,
     MovedBack,
+    /// The user excluded this Item; Temari never organizes it.
+    Excluded,
 }
 
 #[derive(Clone, Debug)]
@@ -133,7 +135,9 @@ pub fn scan(store: &Store, ws: &WorkspaceRecord, readiness: Readiness) -> Result
         let first_seen = store.first_seen(ws.id, file, now)?;
         let stable = now - stamp.mtime_ns.div_euclid(1_000_000_000) >= readiness.stable_secs;
         let known = baseline == Some(false) || now - first_seen >= readiness.wait_secs;
-        let state = if is_moved_back(store, ws, &name, file)? {
+        let state = if store.is_excluded(ws.id, file)? {
+            State::Excluded
+        } else if is_moved_back(store, ws, &name, file)? {
             State::MovedBack
         } else if stable && known {
             State::Eligible
@@ -150,6 +154,39 @@ pub fn scan(store: &Store, ws: &WorkspaceRecord, readiness: Readiness) -> Result
     }
     items.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(items)
+}
+
+/// Adds an Exclusion for the Item called `name` directly under the Workspace.
+/// The Exclusion follows the Item's identity, so it survives renames within
+/// the Workspace (ADR 0004). Returns `false` if it was already excluded.
+pub fn exclude(store: &Store, ws: &WorkspaceRecord, name: &str) -> Result<bool> {
+    let file = item_named(store, ws, name)?;
+    store.add_exclusion(ws.id, file)
+}
+
+/// Removes the Exclusion for the Item called `name` directly under the Workspace.
+pub fn include(store: &Store, ws: &WorkspaceRecord, name: &str) -> Result<()> {
+    let file = item_named(store, ws, name)?;
+    if !store.remove_exclusion(ws.id, file)? {
+        bail!("{name:?} is not excluded");
+    }
+    Ok(())
+}
+
+/// Resolves `name` to an Item that `scan` would report.
+fn item_named(store: &Store, ws: &WorkspaceRecord, name: &str) -> Result<FileId> {
+    if name == ws.library {
+        bail!("{name:?} is the Library");
+    }
+    let meta = top_level(&ws.path)?
+        .into_iter()
+        .find_map(|(n, meta)| (n == name).then_some(meta))
+        .with_context(|| format!("{name:?} is not an Item directly under the Workspace"))?;
+    let file = FileId::of(&meta);
+    if store.baseline_kind(ws.id, file)? == Some(true) {
+        bail!("{name:?} is a Pre-existing Folder, which Temari never organizes");
+    }
+    Ok(file)
 }
 
 /// An Item at a place Temari once moved something from is moved back if it is
