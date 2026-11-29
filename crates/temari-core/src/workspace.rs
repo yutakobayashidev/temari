@@ -177,12 +177,35 @@ pub fn prepare_reconnect(store: &Store, path: &Path, from: &Path) -> Result<Reco
     };
     let runs = store.runs(ws.id)?;
     let mut moves_in_effect = 0;
+    let mut moves_into_library = 0;
     for r in &runs {
-        moves_in_effect += store
-            .moves_of_run(r.id)?
-            .iter()
-            .filter(|m| m.state == MoveState::Done)
-            .count();
+        for m in store.moves_of_run(r.id)? {
+            match m.state {
+                MoveState::Done => {
+                    moves_in_effect += 1;
+                    moves_into_library += 1;
+                }
+                MoveState::Intended => moves_into_library += 1,
+                _ => {}
+            }
+        }
+    }
+    // The Library is made by the first move, so a folder without one cannot
+    // hold Items the Workspace moved; it is most likely the wrong folder.
+    let has_library = fs::symlink_metadata(path.join(&ws.library))
+        .map(|m| m.is_dir())
+        .unwrap_or(false);
+    if moves_into_library > 0 && !has_library {
+        bail!(
+            "{} has no {:?}, but {} Items were moved into the Library of the Workspace \
+             recorded at {}; check that {} is a copy of that Workspace or the folder it was \
+             moved to",
+            path.display(),
+            ws.library,
+            moves_into_library,
+            ws.path.display(),
+            path.display()
+        );
     }
     Ok(Reconnection {
         runs: runs.len(),
