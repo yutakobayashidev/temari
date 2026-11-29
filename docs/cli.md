@@ -6,6 +6,10 @@ How the user makes the decisions Temari leaves to them, without a graphical inte
 
 A manual Run presents its Plan one Move Group at a time. For each Move Group the user chooses to approve it, decline it, or inspect it. Inspecting opens the Move Group's moves in `$EDITOR`, one per line; deleting a line drops that move, and saving returns to the same choice. Nothing moves until every Move Group has been decided.
 
+## Splitting a crowded Destination
+
+`status` and the end of a manual Run print one line naming each Destination with more than 25 Items directly in it. `structure split <Destination>` prints proposed Subdivisions as TOML, listing the Destination's current Subdivisions first because accepting replaces them; `--candidate "name: description"` offers a Subdivision of the user's own. The user edits the file and passes it to `structure split --accept`. Accepting changes the Structure, then shows the Plan for the Items directly in the Destination one Move Group per Subdivision, with the same approve, decline, and inspect choices as a manual Run; `--dry-run` and `--yes` work as they do for `run`. Accepting the same file again makes a new Plan for the Items still directly in the Destination ([ADR 0011](adr/0011-suggest-subdivisions-from-a-second-level-catalog-and-move-existing-items-only-through-an-approved-plan.md)).
+
 ## Stopping, continuing, and undoing
 
 Ctrl-C during the moves stops before the next move. Every approved move was recorded before the first one happened, so the Stopped Run knows which moves are left. `run --continue` performs them, checking each Item just before it moves; `--run <id>` picks a Stopped Run other than the latest. `undo` returns every move of a Run, and `undo --move <id>` returns one move and leaves the rest of its Run in place. `status` lists Stopped Runs with the number of moves left, and the id of every move in effect.

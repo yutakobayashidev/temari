@@ -1,5 +1,9 @@
-//! Structure Drift: Destination folders renamed, moved, or removed outside
-//! Temari, and the Questions that let the user resolve them (ADR 0002).
+//! Structure Drift: Destination and Subdivision folders renamed, moved, or
+//! removed outside Temari, and the Questions that let the user resolve them
+//! (ADR 0002, ADR 0011).
+//!
+//! A Subdivision is named by its place, "Destination/Subdivision", wherever
+//! a Destination name is expected here.
 //!
 //! Temari remembers the identity of each Destination folder it uses (ADR
 //! 0004). Before a Plan is made, every remembered folder is looked up under
@@ -15,16 +19,18 @@ use anyhow::Result;
 
 use crate::identity::FileId;
 use crate::store::{DriftAnswer, DriftQuestionRecord, Store, WorkspaceRecord};
+use crate::structure::split_place;
 use crate::time::now_secs;
 
 /// Where a drifted Destination's folder went.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DriftKind {
-    /// The folder is still directly under the Library, under another name.
+    /// The folder is still directly under the Library, or for a Subdivision
+    /// directly under its Destination, under another name.
     Renamed { to: String },
     /// The folder is now directly under the Workspace, outside the Library.
     MovedOut { to: String },
-    /// The folder is not directly under the Library or the Workspace.
+    /// The folder is not where it could have been renamed or moved out to.
     Missing,
 }
 
@@ -59,15 +65,23 @@ pub enum DriftOutcome {
     Closed(String),
 }
 
-/// Compares the Structure with the Library on disk.
+/// Compares the Structure with the Library on disk. A Subdivision of a
+/// drifted Destination is not reported on its own: its folder moved with the
+/// Destination's, and resolving the Destination settles it.
 pub fn detect(store: &Store, ws: &WorkspaceRecord) -> Result<Vec<Drift>> {
     let structure = store.structure(ws.id)?;
     let library = ws.path.join(&ws.library);
-    let mut lib_entries = None;
     let mut top_entries = None;
-    let mut drifts = Vec::new();
-    for (name, id) in store.destination_folders(ws.id)? {
-        if structure.get(&name).is_none() || id.is_some() && folder_id(&library.join(&name)) == id {
+    let mut drifts: Vec<Drift> = Vec::new();
+    let mut remembered = store.destination_folders(ws.id)?;
+    // Destinations first, so their Subdivisions can be skipped.
+    remembered.sort_by_key(|(name, _)| name.contains('/'));
+    for (name, id) in remembered {
+        if !structure.has_place(&name) || id.is_some() && folder_id(&library.join(&name)) == id {
+            continue;
+        }
+        let (dest, sub) = split_place(&name);
+        if sub.is_some() && drifts.iter().any(|d| d.destination == dest) {
             continue;
         }
         // An identity lost at reconnection cannot be searched for (ADR 0008).
@@ -78,8 +92,11 @@ pub fn detect(store: &Store, ws: &WorkspaceRecord) -> Result<Vec<Drift>> {
             });
             continue;
         };
-        let in_library = lib_entries.get_or_insert_with(|| folders(&library));
-        let kind = if let Some(to) = find(in_library, id) {
+        let parent = match sub {
+            Some(_) => library.join(dest),
+            None => library.clone(),
+        };
+        let kind = if let Some(to) = find(&folders(&parent), id) {
             DriftKind::Renamed { to }
         } else if let Some(to) = find(top_entries.get_or_insert_with(|| folders(&ws.path)), id) {
             DriftKind::MovedOut { to }
@@ -92,12 +109,8 @@ pub fn detect(store: &Store, ws: &WorkspaceRecord) -> Result<Vec<Drift>> {
         });
     }
     // Structure order, so the Questions come in the order the user knows.
-    drifts.sort_by_key(|d| {
-        structure
-            .destinations
-            .iter()
-            .position(|x| x.name == d.destination)
-    });
+    let places = structure.places();
+    drifts.sort_by_key(|d| places.iter().position(|p| *p == d.destination));
     Ok(drifts)
 }
 
@@ -125,7 +138,7 @@ pub fn sync(store: &Store, ws: &WorkspaceRecord) -> Result<Vec<Drift>> {
         if drifted.contains(q.destination.as_str()) {
             continue;
         }
-        let reason = if structure.get(&q.destination).is_none() {
+        let reason = if !structure.has_place(&q.destination) {
             "the Destination is no longer in the Structure"
         } else {
             "the Destination's folder is back under its name"
@@ -149,12 +162,18 @@ pub fn open(store: &Store, ws: &WorkspaceRecord) -> Result<Vec<(DriftQuestionRec
         .collect())
 }
 
-/// Why nothing may move into `destination` now, if nothing may.
+/// Why nothing may move into `destination`, a Destination or a Subdivision's
+/// place, now, if nothing may. A Subdivision is blocked while its Destination is.
 pub(crate) fn blocked(
     store: &Store,
     ws: &WorkspaceRecord,
     destination: &str,
 ) -> Result<Option<String>> {
+    if let (parent, Some(_)) = split_place(destination)
+        && let Some(why) = blocked(store, ws, parent)?
+    {
+        return Ok(Some(why));
+    }
     let at = folder_id(&ws.path.join(&ws.library).join(destination));
     match store.destination_folder(ws.id, destination)? {
         Some(Some(id)) if at == Some(id) => Ok(None),
@@ -173,9 +192,13 @@ pub(crate) fn blocked(
     }
 }
 
-/// Remembers the folder now holding `destination`, unless one is already
-/// remembered. Called after Temari made or used the folder.
+/// Remembers the folder now holding `destination`, and for a Subdivision
+/// the folder of its Destination, unless one is already remembered. Called
+/// after Temari made or used the folder.
 pub(crate) fn remember(store: &Store, ws: &WorkspaceRecord, destination: &str) -> Result<()> {
+    if let (parent, Some(_)) = split_place(destination) {
+        remember(store, ws, parent)?;
+    }
     if store.destination_folder(ws.id, destination)?.is_some() {
         return Ok(());
     }
@@ -225,8 +248,7 @@ pub fn recreate(
         Ok(d) => d,
         Err(outcome) => return Ok(outcome),
     };
-    let library = ws.path.join(&ws.library);
-    let at = library.join(&q.destination);
+    let at = ws.path.join(&ws.library).join(&q.destination);
     let id = match fs::symlink_metadata(&at) {
         Ok(meta) if meta.is_dir() => {
             let id = FileId::of(&meta);
@@ -243,7 +265,9 @@ pub fn recreate(
             ));
         }
         Err(_) => {
-            fs::create_dir_all(&library)?;
+            if let Some(parent) = at.parent() {
+                fs::create_dir_all(parent)?;
+            }
             fs::create_dir(&at)?;
             FileId::of(&fs::symlink_metadata(&at)?)
         }

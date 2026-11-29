@@ -9,6 +9,7 @@ use crate::classify::{Classifier, Judgement, Thresholds};
 use crate::drift;
 use crate::questions;
 use crate::store::{Store, WorkspaceRecord};
+use crate::structure::{Structure, Subdivision, place};
 use crate::time::now_secs;
 use crate::workspace::{self, Readiness, ScannedItem, State};
 
@@ -51,7 +52,7 @@ pub struct Plan {
     pub drifts: Vec<drift::Drift>,
 }
 
-/// All moves of a Plan that go to the same Destination.
+/// All moves of a Plan that go to the same Destination or Subdivision.
 #[derive(Clone, Debug)]
 pub struct MoveGroup<'a> {
     pub destination: &'a str,
@@ -59,19 +60,24 @@ pub struct MoveGroup<'a> {
 }
 
 impl Plan {
-    /// Move Groups in Structure order.
+    /// Move Groups in the order of `order`, the places of the Structure
+    /// (see [`Structure::places`]).
     pub fn groups<'a>(&'a self, order: &'a [String]) -> Vec<MoveGroup<'a>> {
-        order
-            .iter()
-            .filter_map(|d| {
-                let moves: Vec<_> = self.moves.iter().filter(|m| &m.destination == d).collect();
-                (!moves.is_empty()).then_some(MoveGroup {
-                    destination: d.as_str(),
-                    moves,
-                })
-            })
-            .collect()
+        groups(&self.moves, order)
     }
+}
+
+pub(crate) fn groups<'a>(moves: &'a [PlannedMove], order: &'a [String]) -> Vec<MoveGroup<'a>> {
+    order
+        .iter()
+        .filter_map(|d| {
+            let moves: Vec<_> = moves.iter().filter(|m| &m.destination == d).collect();
+            (!moves.is_empty()).then_some(MoveGroup {
+                destination: d.as_str(),
+                moves,
+            })
+        })
+        .collect()
 }
 
 pub fn make_plan(
@@ -107,28 +113,10 @@ pub fn make_plan(
     } else {
         classifier.judge_structure(&facts, &structure)?
     };
-    let mut taken = HashSet::new();
+    let mut settled = Vec::new();
     for (item, judgement) in eligible.into_iter().zip(judgements) {
-        let settled = thresholds.accepts(&judgement) && structure.get(&judgement.choice).is_some();
-        if settled && drifted.contains(&judgement.choice) {
-            plan.held.push(HeldItem {
-                item,
-                judgement,
-                reason: HoldReason::Drift,
-            });
-        } else if settled {
-            let dst = free_target(
-                &ws.path,
-                &ws.library,
-                &judgement.choice,
-                &item.name,
-                &mut taken,
-            );
-            plan.moves.push(PlannedMove {
-                item,
-                destination: judgement.choice,
-                dst,
-            });
+        if thresholds.accepts(&judgement) && structure.get(&judgement.choice).is_some() {
+            settled.push((item, judgement));
         } else {
             store.open_question(ws.id, item.file, &item.name, now_secs())?;
             plan.held.push(HeldItem {
@@ -138,10 +126,62 @@ pub fn make_plan(
             });
         }
     }
+    let places = places_within(classifier, &structure, &settled, thresholds)?;
+    let mut taken = HashSet::new();
+    for ((item, judgement), place) in settled.into_iter().zip(places) {
+        if drifted.contains(&place) || drifted.contains(&judgement.choice) {
+            plan.held.push(HeldItem {
+                item,
+                judgement,
+                reason: HoldReason::Drift,
+            });
+            continue;
+        }
+        let dst = free_target(&ws.path, &ws.library, &place, &item.name, &mut taken);
+        plan.moves.push(PlannedMove {
+            item,
+            destination: place,
+            dst,
+        });
+    }
     Ok(plan)
 }
 
-/// Picks `Library/Destination/name`, adding " (2)", " (3)", … before the
+/// Where each settled Item goes: for a Destination with Subdivisions, the
+/// Subdivision a second judgement settles, else the Destination itself, so
+/// an Item whose Destination is settled is never held (ADR 0011).
+fn places_within(
+    classifier: &dyn Classifier,
+    structure: &Structure,
+    settled: &[(ScannedItem, Judgement)],
+    thresholds: Thresholds,
+) -> Result<Vec<String>> {
+    let mut places: Vec<String> = settled.iter().map(|(_, j)| j.choice.clone()).collect();
+    for d in structure
+        .destinations
+        .iter()
+        .filter(|d| !d.subdivisions.is_empty())
+    {
+        let at: Vec<usize> = (0..settled.len())
+            .filter(|&i| settled[i].1.choice == d.name)
+            .collect();
+        if at.is_empty() {
+            continue;
+        }
+        let facts: Vec<_> = at.iter().map(|&i| settled[i].0.facts()).collect();
+        let choices: Vec<_> = d.subdivisions.iter().map(Subdivision::as_choice).collect();
+        let second = classifier.judge(&facts, &choices)?;
+        for (&i, j) in at.iter().zip(second) {
+            if thresholds.accepts(&j) && d.subdivision(&j.choice).is_some() {
+                places[i] = place(&d.name, &j.choice);
+            }
+        }
+    }
+    Ok(places)
+}
+
+/// Picks `Library/<place>/name`, where a place is a Destination or a
+/// Subdivision's "Destination/Subdivision", adding " (2)", " (3)", … before the
 /// extension when the name is already taken on disk or in this Plan.
 pub(crate) fn free_target(
     root: &Path,
@@ -150,6 +190,7 @@ pub(crate) fn free_target(
     name: &str,
     taken: &mut HashSet<String>,
 ) -> String {
+    let name = name.rsplit('/').next().unwrap_or(name);
     let (stem, ext) = match name.rfind('.') {
         Some(i) if i > 0 => (&name[..i], &name[i..]),
         _ => (name, ""),

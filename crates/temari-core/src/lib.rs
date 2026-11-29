@@ -12,6 +12,7 @@ pub mod plan;
 pub mod questions;
 pub mod run;
 pub mod shell;
+pub mod split;
 pub mod store;
 pub mod structure;
 pub mod workspace;
