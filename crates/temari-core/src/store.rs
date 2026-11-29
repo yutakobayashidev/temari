@@ -208,6 +208,14 @@ CREATE TABLE IF NOT EXISTS questions (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_question_per_item
   ON questions(workspace_id, dev, ino) WHERE state = 'open';
+CREATE TABLE IF NOT EXISTS reconnections (
+  id INTEGER PRIMARY KEY,
+  workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
+  at INTEGER NOT NULL,
+  from_path TEXT NOT NULL,
+  to_path TEXT NOT NULL,
+  last_run_id INTEGER NOT NULL
+);
 ";
 
 impl Store {
@@ -273,12 +281,129 @@ impl Store {
             .optional()?)
     }
 
+    /// The Workspace last recorded at `path`.
+    pub fn workspace_by_path(&self, path: &Path) -> Result<Option<WorkspaceRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, path, dev, ino, library, handed_over_at FROM workspaces WHERE path = ?1",
+                params![path.to_string_lossy()],
+                ws_row,
+            )
+            .optional()?)
+    }
+
     /// Records the Workspace's current path after it was moved or renamed.
     pub fn update_workspace_path(&self, ws: i64, path: &Path) -> Result<()> {
         self.conn.execute(
             "UPDATE workspaces SET path = ?1 WHERE id = ?2",
             params![path.to_string_lossy(), ws],
         )?;
+        Ok(())
+    }
+
+    /// Every Exclusion of a Workspace.
+    pub fn exclusions(&self, ws: i64) -> Result<Vec<FileId>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT dev, ino FROM exclusions WHERE workspace_id = ?1")?;
+        let rows = st
+            .query_map(params![ws], file_id_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// The highest Run id recorded before the Workspace was last reconnected,
+    /// or `None` if it never was. Runs up to it refer to the old identity.
+    pub fn reconnected_after_run(&self, ws: i64) -> Result<Option<i64>> {
+        Ok(self.conn.query_row(
+            "SELECT MAX(last_run_id) FROM reconnections WHERE workspace_id = ?1",
+            params![ws],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Rebinds a Workspace's records to a folder whose identity changed, in one
+    /// transaction (ADR 0008). Records of the old identity that could match
+    /// unrelated Items are replaced: the handover baseline by `folders`, the
+    /// sightings by nothing, and the Exclusions by `exclusions`. Open Questions
+    /// are closed, moves still `planned` are skipped so no Stopped Run can be
+    /// continued, and moves still `intended` are settled as `done` so their
+    /// fingerprints keep protecting Items that may have been moved.
+    pub fn reconnect(
+        &mut self,
+        ws: &WorkspaceRecord,
+        path: &Path,
+        id: FileId,
+        folders: &[FileId],
+        exclusions: &[FileId],
+        now: i64,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let last_run: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM runs WHERE workspace_id = ?1",
+            params![ws.id],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "UPDATE moves SET state = 'done', reason = 'not confirmed; the Workspace was reconnected'
+             WHERE state = 'intended' AND run_id IN (SELECT id FROM runs WHERE workspace_id = ?1)",
+            params![ws.id],
+        )?;
+        tx.execute(
+            "UPDATE moves SET state = 'skipped', reason = 'the Workspace was reconnected before this move'
+             WHERE state = 'planned' AND run_id IN (SELECT id FROM runs WHERE workspace_id = ?1)",
+            params![ws.id],
+        )?;
+        tx.execute(
+            "UPDATE runs SET state = 'stopped', finished_at = ?2 WHERE workspace_id = ?1 AND state = 'running'",
+            params![ws.id, now],
+        )?;
+        tx.execute(
+            "UPDATE questions SET state = 'closed', settled_at = ?2, reason = 'the Workspace was reconnected'
+             WHERE workspace_id = ?1 AND state = 'open'",
+            params![ws.id, now],
+        )?;
+        tx.execute(
+            "DELETE FROM baseline WHERE workspace_id = ?1",
+            params![ws.id],
+        )?;
+        tx.execute(
+            "DELETE FROM sightings WHERE workspace_id = ?1",
+            params![ws.id],
+        )?;
+        tx.execute(
+            "DELETE FROM exclusions WHERE workspace_id = ?1",
+            params![ws.id],
+        )?;
+        for f in folders {
+            tx.execute(
+                "INSERT OR IGNORE INTO baseline (workspace_id, dev, ino, kind) VALUES (?1, ?2, ?3, 'folder')",
+                params![ws.id, f.dev as i64, f.ino as i64],
+            )?;
+        }
+        for f in exclusions {
+            tx.execute(
+                "INSERT OR IGNORE INTO exclusions (workspace_id, dev, ino) VALUES (?1, ?2, ?3)",
+                params![ws.id, f.dev as i64, f.ino as i64],
+            )?;
+        }
+        tx.execute(
+            "UPDATE workspaces SET path = ?2, dev = ?3, ino = ?4 WHERE id = ?1",
+            params![ws.id, path.to_string_lossy(), id.dev as i64, id.ino as i64],
+        )?;
+        tx.execute(
+            "INSERT INTO reconnections (workspace_id, at, from_path, to_path, last_run_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                ws.id,
+                now,
+                ws.path.to_string_lossy(),
+                path.to_string_lossy(),
+                last_run
+            ],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -675,6 +800,13 @@ fn structure_in(conn: &Connection, ws: i64) -> Result<Structure> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(Structure { destinations })
+}
+
+fn file_id_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileId> {
+    Ok(FileId {
+        dev: r.get::<_, i64>(0)? as u64,
+        ino: r.get::<_, i64>(1)? as u64,
+    })
 }
 
 fn ws_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkspaceRecord> {
