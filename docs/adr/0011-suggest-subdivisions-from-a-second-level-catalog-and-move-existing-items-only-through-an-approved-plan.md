@@ -28,5 +28,5 @@ The Library never grows past two levels, and its layout changes only when the us
 
 - Propose Subdivisions with the first Structure, as Sparkle 1.7.2c41 does. Rejected because ADR 0007 starts with one level and subdivides only where Items accumulate.
 - Generate Subdivision names from Item names with a generative model. Rejected for the same reasons ADR 0007 rejected generated Destinations.
-- Group by shared name tokens to find projects. Rejected for now because token groups produced no reliable names in the experiment corpus; users can name projects themselves.
+- Group by shared name tokens to find projects. Rejected for now because a shared token does not by itself give the group a name or a description; users can name projects themselves.
 - Hold Items whose Subdivision is unsettled. Rejected because the Destination is settled and holding would leave them loose in the Workspace.
