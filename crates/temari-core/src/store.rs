@@ -123,6 +123,12 @@ CREATE TABLE IF NOT EXISTS destinations (
   description TEXT NOT NULL,
   PRIMARY KEY (workspace_id, name)
 );
+CREATE TABLE IF NOT EXISTS exclusions (
+  workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
+  dev INTEGER NOT NULL,
+  ino INTEGER NOT NULL,
+  PRIMARY KEY (workspace_id, dev, ino)
+);
 CREATE TABLE IF NOT EXISTS runs (
   id INTEGER PRIMARY KEY,
   workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
@@ -264,6 +270,38 @@ impl Store {
         )?)
     }
 
+    // ----- Exclusions -----
+
+    /// Records an Exclusion. Returns `false` if the Item was already excluded.
+    pub fn add_exclusion(&self, ws: i64, id: FileId) -> Result<bool> {
+        let n = self.conn.execute(
+            "INSERT OR IGNORE INTO exclusions (workspace_id, dev, ino) VALUES (?1, ?2, ?3)",
+            params![ws, id.dev as i64, id.ino as i64],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Removes an Exclusion. Returns `false` if the Item was not excluded.
+    pub fn remove_exclusion(&self, ws: i64, id: FileId) -> Result<bool> {
+        let n = self.conn.execute(
+            "DELETE FROM exclusions WHERE workspace_id = ?1 AND dev = ?2 AND ino = ?3",
+            params![ws, id.dev as i64, id.ino as i64],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn is_excluded(&self, ws: i64, id: FileId) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM exclusions WHERE workspace_id = ?1 AND dev = ?2 AND ino = ?3",
+                params![ws, id.dev as i64, id.ino as i64],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     // ----- Structure -----
 
     pub fn set_structure(&mut self, ws: i64, s: &Structure) -> Result<()> {
@@ -283,19 +321,28 @@ impl Store {
         Ok(())
     }
 
-    pub fn structure(&self, ws: i64) -> Result<Structure> {
-        let mut st = self.conn.prepare(
-            "SELECT name, description FROM destinations WHERE workspace_id = ?1 ORDER BY position",
+    /// Adds a Destination to the end of an accepted Structure. Nothing else
+    /// changes, and the Structure is left as it was if the result is invalid.
+    pub fn add_destination(&mut self, ws: i64, d: Destination) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let mut s = structure_in(&tx, ws)?;
+        if s.destinations.is_empty() {
+            bail!("this Workspace has no accepted Structure yet");
+        }
+        s.destinations.push(d);
+        s.validate()?;
+        let d = s.destinations.last().expect("just pushed");
+        tx.execute(
+            "INSERT INTO destinations (workspace_id, position, name, description)
+             VALUES (?1, (SELECT COALESCE(MAX(position), -1) + 1 FROM destinations WHERE workspace_id = ?1), ?2, ?3)",
+            params![ws, d.name, d.description],
         )?;
-        let destinations = st
-            .query_map(params![ws], |r| {
-                Ok(Destination {
-                    name: r.get(0)?,
-                    description: r.get(1)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Structure { destinations })
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn structure(&self, ws: i64) -> Result<Structure> {
+        structure_in(&self.conn, ws)
     }
 
     // ----- Runs and moves -----
@@ -467,6 +514,21 @@ impl Store {
             })
             .collect()
     }
+}
+
+fn structure_in(conn: &Connection, ws: i64) -> Result<Structure> {
+    let mut st = conn.prepare(
+        "SELECT name, description FROM destinations WHERE workspace_id = ?1 ORDER BY position",
+    )?;
+    let destinations = st
+        .query_map(params![ws], |r| {
+            Ok(Destination {
+                name: r.get(0)?,
+                description: r.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Structure { destinations })
 }
 
 fn ws_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkspaceRecord> {
