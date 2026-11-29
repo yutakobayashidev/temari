@@ -10,12 +10,7 @@ name = "temari"
 path = "src/main.rs"
 
 [dependencies]
-temari-core = { path = "../temari-core" }
-temari-schedule = { path = "../temari-schedule" }
-anyhow.workspace = true
+anyhow = "1.0.105"
 clap.workspace = true
-directories.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-shlex.workspace = true
-tempfile.workspace = true
+ctrlc = "3.5.3"
+temari-core = { version = "0.1.0", path = "../temari-core" }

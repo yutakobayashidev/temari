@@ -1,4 +1,5 @@
 /target/
+/result
 /.temari.toml
 /.direnv/
 .env
@@ -10,13 +11,7 @@
 *.key
 *.p12
 *.pem
-/.agent/skills/
-/.agents/skills/
-/.claude/skills/
-/.codex/skills/
-/.cursor/skills/
-/.gemini/skills/
-/.github/skills/
-/.opencode/skills/
-/.pi/skills/
-/.windsurf/skills/
+
+# Third-party papers collected for literature notes
+/docs/surveyor/incoming/*
+!/docs/surveyor/incoming/*.bib

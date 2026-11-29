@@ -15,8 +15,6 @@ For local verification, run:
 $ cargo fmt --all -- --check
 $ cargo clippy --workspace --all-targets -- -D warnings
 $ cargo test --workspace
-$ corepack pnpm --dir apps/temari-desktop install --frozen-lockfile
-$ corepack pnpm --dir apps/temari-desktop build
 ```
 
-Changes maintained in this repository must preserve the trust boundaries in [AGENTS.md](AGENTS.md), add behavior-focused tests where a boundary changes, and check `README.md`, `AGENTS.md`, `CLAUDE.md`, and related `docs/` files for documentation impact.
+Changes maintained in this repository must follow [AGENTS.md](AGENTS.md), add behavior-focused tests where a boundary changes, and check `README.md`, `AGENTS.md`, `CLAUDE.md`, and related documentation for documentation impact.
