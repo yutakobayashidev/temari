@@ -16,7 +16,7 @@ ADR 0005 recognizes a Workspace by its file system identity and asks the user to
 - The handover baseline is rebuilt. Every folder directly in the new folder, except the Library, becomes a Pre-existing Folder, because Temari cannot tell which of them the user had at handover, and leaving a folder alone is the safe mistake. No file is recorded as loose at handover.
 - Every first-seen time is forgotten, so every loose file waits as if it had just appeared.
 - Moves recorded before the reconnection keep their content fingerprints, which still identify exact copies, but their device and inode numbers are no longer compared. An Item is a Moved-Back Item through such a move only if it is an exact copy of what was moved.
-- Runs recorded before the reconnection cannot be undone, and the folders they created are not removed.
+- Runs recorded before the reconnection can be neither continued nor undone. Their moves still planned become Skipped Moves, neither a whole Run nor a single move of one can be undone, and the folders they created are not removed.
 - If the old folder still exists with its recorded identity, as after a copy, moves left intended by an interrupted Run are settled against it first, and each Exclusion is carried over to the entry of the same name directly in the new folder. Otherwise moves left intended are recorded as done but unconfirmed, so their fingerprints keep protecting the Items, and Exclusions are dropped.
 - Open Questions are closed. The next Run opens them again for Items that are still held.
 
@@ -24,7 +24,7 @@ When a path is not a Workspace, the error message suggests `temari reconnect` as
 
 ## Consequences
 
-No record taken from the old folder can make an Item a Pre-existing Folder or a Moved-Back Item by its device and inode numbers. Folders that appeared after handover and are still loose at reconnection are never organized. Loose files wait one waiting period before they become eligible. Items moved before the reconnection must be returned by hand if the user wants them back, and a returned Item is protected only if it is unchanged. After a move to another file system, Exclusions must be made again. After a copy, the original folder is no longer a Workspace; handing it over again starts with empty records.
+No record taken from the old folder can make an Item a Pre-existing Folder or a Moved-Back Item by its device and inode numbers. Folders that appeared after handover and are still loose at reconnection are never organized. Loose files wait one waiting period before they become eligible. A Stopped Run from before the reconnection must be started again as a new Run. Items moved before the reconnection must be returned by hand if the user wants them back, and a returned Item is protected only if it is unchanged. After a move to another file system, Exclusions must be made again. After a copy, the original folder is no longer a Workspace; handing it over again starts with empty records.
 
 ## Considered Options
 

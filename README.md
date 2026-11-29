@@ -15,8 +15,10 @@ $EDITOR structure.toml                       # rename, rewrite, or remove Destin
 temari -w ~/Downloads structure accept structure.toml
 temari -w ~/Downloads run --dry-run          # see the Plan
 temari -w ~/Downloads run                    # approve each Move Group, then move
+temari -w ~/Downloads run --continue         # continue the latest Stopped Run
 temari -w ~/Downloads questions              # decide what to do with Held Items
 temari -w ~/Downloads undo                   # undo the latest Run
+temari -w ~/Downloads undo --move 12         # undo one move (ids are listed by status)
 temari -w ~/Downloads status
 temari -w ~/Downloads exclude taxes.pdf      # never organize this Item, even after a rename
 temari -w ~/Downloads include taxes.pdf      # remove that Exclusion
@@ -30,9 +32,11 @@ Each Held Item gets one open Question. `questions` asks them one at a time: move
 
 Folders that were already in the Workspace at handover are never touched. New files wait until they have been seen for a day and unchanged for ten minutes; `run --now` skips the wait. Organized Items go to `Temari Library/` inside the Workspace. Records live in `$XDG_STATE_HOME/temari` on Linux and `~/Library/Application Support/temari` on macOS, or in `$TEMARI_STATE_DIR`.
 
-Temari recognizes a Workspace by its file system identity, so it follows a Workspace renamed or moved on the same disk. A copy, or a move to another disk, needs `reconnect`. It keeps the Structure and the history of Runs, treats every folder then in the Workspace as a Pre-existing Folder, makes loose files wait again, and makes earlier Runs impossible to undo ([ADR 0008](docs/adr/0008-reconnect-a-workspace-by-rebuilding-records-that-depend-on-its-old-identity.md)).
+Pressing Ctrl-C during the moves stops before the next move and leaves a Stopped Run. `run --continue` performs its remaining moves; an Item that changed or was excluded in the meantime becomes a Skipped Move.
 
-Not built yet: renaming or removing Destinations, Automatic Organization, Content Reading, and continuing a Stopped Run.
+Temari recognizes a Workspace by its file system identity, so it follows a Workspace renamed or moved on the same disk. A copy, or a move to another disk, needs `reconnect`. It keeps the Structure and the history of Runs, treats every folder then in the Workspace as a Pre-existing Folder, makes loose files wait again, and makes earlier Runs impossible to undo or continue ([ADR 0008](docs/adr/0008-reconnect-a-workspace-by-rebuilding-records-that-depend-on-its-old-identity.md)).
+
+Not built yet: renaming or removing Destinations, Automatic Organization, and Content Reading.
 
 ## Development
 

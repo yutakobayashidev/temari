@@ -1,15 +1,15 @@
 //! Reconnecting a Workspace whose file system identity changed (ADR 0008).
 
+use std::cell::Cell;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
 use temari_core::classify::{Classifier, ItemFacts, Judgement, Thresholds};
 use temari_core::plan::make_plan;
-use temari_core::run::{apply, undo_run};
-use temari_core::store::{Store, WorkspaceRecord};
+use temari_core::run::{apply, continue_run, undo_move, undo_run};
+use temari_core::store::{MoveState, Store, WorkspaceRecord};
 use temari_core::structure::{Destination, Structure};
 use temari_core::workspace::{self, Readiness, ScannedItem, State};
 
@@ -76,9 +76,17 @@ fn fixture(files: &[&str]) -> Fixture {
 /// Organizes every eligible Item and returns the Run id.
 fn organize(store: &Store, ws: &WorkspaceRecord) -> i64 {
     let plan = make_plan(store, ws, &AlwaysSure, Thresholds::MANUAL, NOW).unwrap();
-    apply(store, ws, &plan.moves, &AtomicBool::new(false))
-        .unwrap()
-        .run_id
+    apply(store, ws, &plan.moves, &|| false).unwrap().run_id
+}
+
+/// Lets `k` moves happen, then asks the Run to stop.
+fn stop_after(k: usize) -> impl Fn() -> bool {
+    let asked = Cell::new(0);
+    move || {
+        let n = asked.get();
+        asked.set(n + 1);
+        n >= k
+    }
 }
 
 /// Copies a folder tree; every copied entry gets a new identity.
@@ -141,6 +149,36 @@ fn a_copied_workspace_keeps_its_structure_and_runs_after_reconnecting() {
     let undone = undo_run(&fx.store, &ws, second).unwrap();
     assert_eq!(undone.returned, 1);
     assert!(copy.join("receipt.pdf").exists());
+}
+
+#[test]
+fn a_stopped_run_from_before_reconnecting_can_be_neither_continued_nor_undone() {
+    let mut fx = fixture(&["invoice.pdf", "receipt.pdf"]);
+    let plan = make_plan(&fx.store, &fx.ws, &AlwaysSure, Thresholds::MANUAL, NOW).unwrap();
+    let report = apply(&fx.store, &fx.ws, &plan.moves, &stop_after(1)).unwrap();
+    assert!(report.stopped);
+    let copy = fx.tmp.path().join("Copy");
+    copy_tree(&fx.root, &copy);
+    let r = workspace::prepare_reconnect(&fx.store, &copy, &fx.root).unwrap();
+    let ws = workspace::reconnect(&mut fx.store, r).unwrap();
+
+    assert!(continue_run(&fx.store, &ws, None, &|| false).is_err());
+    assert!(continue_run(&fx.store, &ws, Some(report.run_id), &|| false).is_err());
+    let done = fx
+        .store
+        .moves_of_run(report.run_id)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.state == MoveState::Done)
+        .unwrap();
+    let err = undo_move(&fx.store, &ws, done.id).unwrap_err().to_string();
+    assert!(err.contains("reconnected"), "{err}");
+    assert!(copy.join(&done.dst).exists(), "nothing moved back");
+    assert_eq!(
+        fs::read_dir(&copy).unwrap().count(),
+        3,
+        "the copy still holds the Library, My Projects, and the Item left loose"
+    );
 }
 
 #[test]
