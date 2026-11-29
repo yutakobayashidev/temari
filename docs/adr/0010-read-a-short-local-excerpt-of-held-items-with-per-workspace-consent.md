@@ -19,11 +19,11 @@ Temari extracts locally and sends only the extract, never file bytes:
 - Plain text, Markdown, CSV, JSON, and source code: the beginning of the file.
 - PDF: text from the text layer.
 - Word documents (`docx`): text from the document body.
-- Images: metadata only, namely pixel dimensions, camera make and model, and markers that identify screenshots. Temari does not run OCR or read pixels.
+- Images: metadata only, namely camera make and model and markers that identify screenshots, sent with the pixel dimensions. Metadata that contains only the pixel dimensions counts as an empty extract. Temari does not run OCR or read pixels.
 
 At most about 2,000 characters are sent per Item, together with the name facts already sent. Files larger than 50 MB are not read. An Item whose extract is empty or fails to read stays held, with no further fallback.
 
-The Item is classified again in the same form as before, a choice plus a separate scope question, with the extract added to the instructions. For now Content Reading is used only in manual Runs, where the user approves the Plan. Automatic Runs use it only after an experiment on the same corpus shows that it does not add unsafe moves compared with name-only classification at the automatic thresholds.
+The Item is classified again in the same form as before, a choice plus a separate scope question, with the extract added to the instructions. For now Content Reading is used only in manual Runs, where the user approves the Plan. Automatic Runs use it only after an experiment on a corpus labeled by the user shows that it does not add unsafe moves at the automatic thresholds. A first benchmark (`docs/experiments/2026-11-30-content-reading-of-held-items-with-jev.md`) added 26 correct moves and no unsafe move at the automatic thresholds, but its 86 Items were labeled by the agent.
 
 ## Consequences
 
