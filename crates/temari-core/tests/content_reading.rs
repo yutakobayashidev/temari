@@ -5,9 +5,11 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::Result;
+use temari_core::automatic::{self, Notifier, Outcome};
 use temari_core::classify::{Classifier, ItemFacts, Judgement};
 use temari_core::content::MAX_FILE_BYTES;
 use temari_core::plan::{HoldReason, Plan, RunKind, make_plan};
+use temari_core::run::apply;
 use temari_core::store::{Store, WorkspaceRecord};
 use temari_core::structure::{Destination, Structure};
 use temari_core::workspace::{self, Readiness};
@@ -206,4 +208,31 @@ fn disabling_stops_reading_again() {
     let classifier = Recording::default();
     make_plan(&fx.store, &fx.ws, &classifier, RunKind::Manual, NOW).unwrap();
     assert!(classifier.asked_with_excerpt().is_empty());
+}
+
+#[test]
+fn scheduled_automatic_runs_never_read_contents() {
+    let fx = fixture();
+    let plan = make_plan(
+        &fx.store,
+        &fx.ws,
+        &Recording::default(),
+        RunKind::Manual,
+        NOW,
+    )
+    .unwrap();
+    apply(&fx.store, &fx.ws, &plan.moves, &|| false).unwrap();
+    automatic::enable(&fx.store, &fx.ws).unwrap();
+    workspace::set_content_reading(&fx.store, &fx.ws, true).unwrap();
+
+    let classifier = Recording::default();
+    let outcome =
+        automatic::run(&fx.store, &fx.ws, &classifier, NOW, &Notifier::new(None)).unwrap();
+    assert!(matches!(outcome, Outcome::Ran(_)), "{outcome:?}");
+    assert!(!classifier.asked.borrow().is_empty());
+    assert!(classifier.asked_with_excerpt().is_empty());
+    assert!(
+        fx.root.join("document (3).txt").exists(),
+        "its name alone does not settle it"
+    );
 }

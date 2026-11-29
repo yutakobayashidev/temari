@@ -337,3 +337,56 @@ fn a_destination_renamed_before_reconnecting_stays_in_drift() {
     assert!(copy.join("Temari Library/書類/receipt.pdf").exists());
     assert!(copy.join("Temari Library/紙/invoice.pdf").exists());
 }
+
+#[test]
+fn a_workspace_with_moves_is_not_reconnected_to_a_folder_without_a_library() {
+    let fx = fixture(&["invoice.pdf"]);
+    organize(&fx.store, &fx.ws);
+    let unrelated = fx.tmp.path().join("Photos");
+    fs::create_dir(&unrelated).unwrap();
+    fs::create_dir(unrelated.join("2026")).unwrap();
+    fs::write(unrelated.join("beach.jpg"), "beach").unwrap();
+
+    let err = workspace::prepare_reconnect(&fx.store, &unrelated, &fx.root)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Temari Library"), "{err}");
+    assert!(err.contains("a copy of that Workspace"), "{err}");
+
+    // Nothing changed: the Workspace is still where it was.
+    assert_eq!(workspace::open(&fx.store, &fx.root).unwrap().id, fx.ws.id);
+    assert!(workspace::open(&fx.store, &unrelated).is_err());
+    assert!(fx.root.join("Temari Library/書類/invoice.pdf").exists());
+    assert_eq!(fs::read_dir(&unrelated).unwrap().count(), 2);
+}
+
+#[test]
+fn a_workspace_without_moves_is_reconnected_to_a_folder_without_a_library() {
+    let mut fx = fixture(&["invoice.pdf"]);
+    let moved = fx.tmp.path().join("Moved");
+    copy_tree(&fx.root, &moved);
+    fs::remove_dir_all(&fx.root).unwrap();
+    assert!(!moved.join("Temari Library").exists());
+
+    let r = workspace::prepare_reconnect(&fx.store, &moved, &fx.root).unwrap();
+    let ws = workspace::reconnect(&mut fx.store, r).unwrap();
+    assert_eq!(ws.id, fx.ws.id);
+    assert_eq!(workspace::open(&fx.store, &moved).unwrap().id, ws.id);
+}
+
+#[test]
+fn a_workspace_whose_moves_were_all_undone_needs_no_library() {
+    let mut fx = fixture(&["invoice.pdf"]);
+    let run = organize(&fx.store, &fx.ws);
+    undo_run(&fx.store, &fx.ws, run).unwrap();
+    assert!(
+        !fx.root.join("Temari Library").exists(),
+        "undoing removed the empty Library"
+    );
+    let copy = fx.tmp.path().join("Copy");
+    copy_tree(&fx.root, &copy);
+
+    let r = workspace::prepare_reconnect(&fx.store, &copy, &fx.root).unwrap();
+    let ws = workspace::reconnect(&mut fx.store, r).unwrap();
+    assert_eq!(ws.id, fx.ws.id);
+}

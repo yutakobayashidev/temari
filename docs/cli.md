@@ -20,10 +20,14 @@ Ctrl-C during the moves stops before the next move. Every approved move was reco
 
 A command lists open Questions one at a time and offers the answers that fit each Question, plus "later", which leaves it open. Questions about Structure Drift come first, because resolving them changes where Held Items may go. Each answer is kept as soon as it is given, so stopping partway loses nothing.
 
+## Permitting Automatic Organization
+
+`auto enable` grants the permission for the Workspace and `auto disable` withdraws it. `enable` refuses, with the reason, until a manual Run has finished and while Structure Drift is unresolved; after Drift, or after a Destination is renamed or removed, it refuses until another manual Run finishes. `status` shows "Automatic Organization: on", or "off" with the reason. The schedule runs `run --auto --all`, which prints one line per Workspace: what it moved, or why it was skipped.
+
 ## Learning about new Questions
 
-After an automatic Run that opens new Questions, Temari runs the configured notification command once with the number of new Questions (ADR 0009). The status command and the end of every manual Run also show how many Questions are open, and list Destinations in Structure Drift.
+After an automatic Run that opens new Questions, Temari runs the configured notification command (`TEMARI_NOTIFY_COMMAND`) once, with a title giving the number of new Questions and a message naming the Workspace (ADR 0009). The status command and the end of every manual Run also show how many Questions are open, and list Destinations in Structure Drift.
 
 ## Reconnecting a Workspace
 
-When a Workspace was copied or moved to another disk, the reconnect command names the folder it is in now and the path it had before. Before anything changes, Temari shows the old path, the number of Runs, the number of moves in effect, how many Exclusions carry over, and what the reconnection gives up, and asks the user to confirm ([ADR 0008](adr/0008-reconnect-a-workspace-by-rebuilding-records-that-depend-on-its-old-identity.md)).
+When a Workspace was copied or moved to another disk, the reconnect command names the folder it is in now and the path it had before. Before anything changes, Temari shows the old path, the number of Runs, the number of moves in effect, how many Exclusions carry over, and what the reconnection gives up, and asks the user to confirm. It refuses a folder without a Library when the Workspace has moves into the Library that are still in effect ([ADR 0008](adr/0008-reconnect-a-workspace-by-rebuilding-records-that-depend-on-its-old-identity.md)).
