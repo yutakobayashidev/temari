@@ -138,7 +138,7 @@ fn real_main() -> Result<()> {
             println!("  - keep the Structure and the history of Runs");
             println!("  - leave every folder now directly in it alone, as Pre-existing Folders");
             println!("  - make every loose file wait again, as if it had just appeared");
-            println!("  - make Runs so far impossible to undo");
+            println!("  - make Runs so far impossible to undo or continue");
             if r.exclusions > 0 {
                 println!(
                     "  - carry over {} of {} Exclusions (matched by name in the old folder)",
