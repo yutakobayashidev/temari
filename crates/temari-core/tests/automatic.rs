@@ -4,9 +4,9 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use temari_core::automatic::{self, Notification, Notifier, Off, Outcome, Permission};
-use temari_core::classify::{Classifier, ItemFacts, Judgement, Thresholds};
+use temari_core::classify::{Classifier, ItemFacts, Judgement};
 use temari_core::drift;
-use temari_core::plan::make_plan;
+use temari_core::plan::{RunKind, make_plan};
 use temari_core::run::{apply, undo_run};
 use temari_core::store::{Store, WorkspaceRecord};
 use temari_core::structure::{Destination, Structure};
@@ -84,7 +84,7 @@ impl Fixture {
     }
 
     fn manual_run(&self) {
-        let plan = make_plan(&self.store, &self.ws, &ByExtension, Thresholds::MANUAL, NOW).unwrap();
+        let plan = make_plan(&self.store, &self.ws, &ByExtension, RunKind::Manual, NOW).unwrap();
         apply(&self.store, &self.ws, &plan.moves, &|| false).unwrap();
     }
 

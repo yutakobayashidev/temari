@@ -65,6 +65,7 @@ impl ScannedItem {
             extension,
             size: self.stamp.size,
             modified: time::date(self.stamp.mtime_ns.div_euclid(1_000_000_000)),
+            excerpt: None,
         }
     }
 }
@@ -326,6 +327,12 @@ pub fn scan(store: &Store, ws: &WorkspaceRecord, readiness: Readiness) -> Result
     }
     items.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(items)
+}
+
+/// Allows or forbids Content Reading in the Workspace (ADR 0010). Returns
+/// whether the setting changed.
+pub fn set_content_reading(store: &Store, ws: &WorkspaceRecord, enabled: bool) -> Result<bool> {
+    store.set_content_reading(ws.id, enabled, now_secs())
 }
 
 /// Adds an Exclusion for the Item called `name` directly under the Workspace.

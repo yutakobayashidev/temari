@@ -6,6 +6,12 @@ How the user makes the decisions Temari leaves to them, without a graphical inte
 
 A manual Run presents its Plan one Move Group at a time. For each Move Group the user chooses to approve it, decline it, or inspect it. Inspecting opens the Move Group's moves in `$EDITOR`, one per line; deleting a line drops that move, and saving returns to the same choice. Nothing moves until every Move Group has been decided.
 
+Moves whose Destination was settled by Content Reading carry the `[contents]` mark, and the Plan's summary counts them, so the user can tell them from moves settled by name before approving.
+
+## Allowing Content Reading
+
+`content enable` allows manual Runs in the Workspace to send a short local excerpt of Items whose names settle nothing, and says what is read and what is sent. `content disable` stops it. `status` shows whether it is on ([ADR 0010](adr/0010-read-a-short-local-excerpt-of-held-items-with-per-workspace-consent.md)).
+
 ## Stopping, continuing, and undoing
 
 Ctrl-C during the moves stops before the next move. Every approved move was recorded before the first one happened, so the Stopped Run knows which moves are left. `run --continue` performs them, checking each Item just before it moves; `--run <id>` picks a Stopped Run other than the latest. `undo` returns every move of a Run, and `undo --move <id>` returns one move and leaves the rest of its Run in place. `status` lists Stopped Runs with the number of moves left, and the id of every move in effect.

@@ -7,10 +7,11 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use temari_core::automatic::{self, Notification, Notifier, Outcome as AutoOutcome, Permission};
 use temari_core::catalog;
-use temari_core::classify::{Classifier, Thresholds, propose};
+use temari_core::classify::{Classifier, propose};
+use temari_core::content;
 use temari_core::drift::{self, Drift, DriftKind, DriftOutcome};
 use temari_core::jev::Jev;
-use temari_core::plan::{HoldReason, PlannedMove, make_plan};
+use temari_core::plan::{HoldReason, PlannedMove, RunKind, make_plan};
 use temari_core::questions::{self, Outcome};
 use temari_core::run::{RunReport, apply, continue_run, recover, undo_move, undo_run};
 use temari_core::shell::quote as shell;
@@ -105,6 +106,20 @@ enum Cmd {
     Exclude { name: String },
     /// Remove an Exclusion, so Temari may organize the Item again.
     Include { name: String },
+    /// Allow or forbid reading a short excerpt of Items whose names settle
+    /// nothing (Content Reading).
+    Content {
+        #[command(subcommand)]
+        action: ContentCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ContentCmd {
+    /// Allow manual Runs to send a short excerpt of held Items to the classifier.
+    Enable,
+    /// Stop reading contents; only names are used again.
+    Disable,
 }
 
 #[derive(Subcommand)]
@@ -241,6 +256,30 @@ fn real_main() -> Result<()> {
             workspace::include(&store, &ws, &name)?;
             println!("Removed the Exclusion for {name}.");
         }
+        Cmd::Content { action } => {
+            let ws = workspace::open(&store, &cli.workspace)?;
+            match action {
+                ContentCmd::Enable => {
+                    workspace::set_content_reading(&store, &ws, true)?;
+                    println!("Content Reading is on for {}.", ws.path.display());
+                    println!(
+                        "Manual Runs read Items whose names settle no Destination, extract up to \
+                         {} characters locally (text, PDF text layer, docx body, image camera and \
+                         screenshot metadata), and send only that excerpt to the classifier. Files \
+                         over {} MB are not read. Automatic Runs never read contents.",
+                        content::MAX_CHARS,
+                        content::MAX_FILE_BYTES / (1024 * 1024)
+                    );
+                }
+                ContentCmd::Disable => {
+                    workspace::set_content_reading(&store, &ws, false)?;
+                    println!(
+                        "Content Reading is off for {}. Only names are used.",
+                        ws.path.display()
+                    );
+                }
+            }
+        }
         Cmd::Run {
             dry_run,
             yes,
@@ -316,6 +355,14 @@ fn real_main() -> Result<()> {
                     .map(|d| d.name.as_str())
                     .collect::<Vec<_>>()
                     .join(", ")
+            );
+            println!(
+                "Content Reading: {}",
+                if store.content_reading(ws.id)? {
+                    "on (manual Runs read held Items; `temari content disable` to stop)"
+                } else {
+                    "off (`temari content enable` to allow)"
+                }
             );
             print_drifts(&drift::sync(&store, &ws)?);
             match automatic::permission(&store, &ws)? {
@@ -600,16 +647,22 @@ fn run(
     dry_run: bool,
     yes: bool,
 ) -> Result<()> {
-    let plan = make_plan(store, ws, classifier, Thresholds::MANUAL, readiness)?;
+    let plan = make_plan(store, ws, classifier, RunKind::Manual, readiness)?;
     let order: Vec<String> = store
         .structure(ws.id)?
         .destinations
         .into_iter()
         .map(|d| d.name)
         .collect();
+    let by_content = plan.moves.iter().filter(|m| m.by_content).count();
     println!(
-        "Plan: {} moves, {} held, {} waiting, {} moved back, {} excluded.",
+        "Plan: {} moves{}, {} held, {} waiting, {} moved back, {} excluded.",
         plan.moves.len(),
+        if by_content > 0 {
+            format!(" ({by_content} settled by {CONTENT_MARK})")
+        } else {
+            String::new()
+        },
         plan.held.len(),
         plan.waiting.len(),
         plan.moved_back.len(),
@@ -619,7 +672,11 @@ fn run(
     for group in plan.groups(&order) {
         println!("\n{} — {} Items", group.destination, group.moves.len());
         for m in group.moves.iter().take(5) {
-            println!("  {}", m.item.name);
+            if m.by_content {
+                println!("  {} {CONTENT_MARK}", m.item.name);
+            } else {
+                println!("  {}", m.item.name);
+            }
         }
         if group.moves.len() > 5 {
             println!("  … and {} more", group.moves.len() - 5);
@@ -762,6 +819,9 @@ fn print_automatic(path: &str, outcome: AutoOutcome) {
         }
     }
 }
+
+/// Marks a move whose Destination was settled by Content Reading.
+const CONTENT_MARK: &str = "[contents]";
 
 /// Ctrl-C during the moves stops before the next move (a Stopped Run).
 fn stop_on_ctrl_c() -> Result<impl Fn() -> bool> {

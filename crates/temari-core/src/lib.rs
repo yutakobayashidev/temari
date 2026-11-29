@@ -5,6 +5,7 @@
 pub mod automatic;
 pub mod catalog;
 pub mod classify;
+pub mod content;
 pub mod drift;
 pub mod identity;
 pub mod jev;

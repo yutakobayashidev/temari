@@ -4,13 +4,16 @@ use anyhow::Result;
 
 use crate::structure::{Destination, Structure};
 
-/// What a classifier knows about an Item. Contents are not read.
+/// What a classifier knows about an Item.
 #[derive(Clone, Debug)]
 pub struct ItemFacts {
     pub name: String,
     pub extension: String,
     pub size: u64,
     pub modified: String,
+    /// A short excerpt of the contents, present only when Content Reading
+    /// looked at an Item its name did not settle (ADR 0010).
+    pub excerpt: Option<String>,
 }
 
 /// A classifier's answer for one Item, before thresholds are applied.
@@ -20,7 +23,8 @@ pub struct Judgement {
     pub choice: String,
     /// Confidence of the choice.
     pub confidence: f64,
-    /// Probability that the name settles a single Destination.
+    /// Probability that the name (and the excerpt, if any) settles a single
+    /// Destination.
     pub scope: f64,
 }
 
