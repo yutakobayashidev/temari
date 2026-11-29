@@ -8,6 +8,7 @@ use anyhow::{Result, bail};
 
 use crate::identity::{FileId, Stamp, fingerprint};
 use crate::plan::PlannedMove;
+use crate::rename::rename_noreplace;
 use crate::store::{MoveRecord, MoveState, Store, WorkspaceRecord};
 use crate::time::now_secs;
 
@@ -63,7 +64,7 @@ pub fn apply(
         rec.fingerprint = Some(fingerprint(&src)?);
         ensure_dirs(store, ws, run_id, &rec.dst)?;
         let id = store.record_intended(&rec)?;
-        match fs::rename(&src, &dst) {
+        match rename_noreplace(&src, &dst) {
             Ok(()) => {
                 store.set_move_state(id, MoveState::Done, None)?;
                 report.done += 1;
@@ -201,7 +202,12 @@ pub fn undo_run(store: &Store, ws: &WorkspaceRecord, run: i64) -> Result<UndoRep
             ));
             continue;
         }
-        fs::rename(&dst, &src)?;
+        if let Err(e) = rename_noreplace(&dst, &src) {
+            report
+                .kept
+                .push((m.src.clone(), format!("could not move back: {e}")));
+            continue;
+        }
         store.set_move_state(m.id, MoveState::Undone, None)?;
         report.returned += 1;
     }

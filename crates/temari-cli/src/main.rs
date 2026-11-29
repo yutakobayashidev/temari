@@ -1,7 +1,7 @@
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -258,7 +258,17 @@ fn run(
         println!("\nNothing moved.");
         return Ok(());
     }
-    let report = apply(store, ws, &approved, &AtomicBool::new(false))?;
+    // Ctrl-C during the moves stops before the next move (a Stopped Run).
+    static STOP: AtomicBool = AtomicBool::new(false);
+    ctrlc::set_handler(|| STOP.store(true, Ordering::SeqCst))?;
+    println!(
+        "\nMoving {} Items. Press Ctrl-C to stop after the current move.",
+        approved.len()
+    );
+    let report = apply(store, ws, &approved, &STOP)?;
+    if report.stopped {
+        println!("Stopped. Moves so far are recorded; undo them with the command below.");
+    }
     println!("\nRun {}: moved {} Items.", report.run_id, report.done);
     for (item, why) in &report.skipped {
         println!("  skipped {item}: {why}");

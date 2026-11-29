@@ -12,4 +12,5 @@ pub mod store;
 pub mod structure;
 pub mod workspace;
 
+mod rename;
 mod time;
