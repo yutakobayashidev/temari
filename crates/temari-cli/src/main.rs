@@ -11,7 +11,7 @@ use temari_core::jev::Jev;
 use temari_core::plan::{PlannedMove, make_plan};
 use temari_core::run::{apply, recover, undo_run};
 use temari_core::store::Store;
-use temari_core::structure::Structure;
+use temari_core::structure::{Destination, Structure};
 use temari_core::workspace::{self, Readiness, State};
 
 #[derive(Parser)]
@@ -58,6 +58,10 @@ enum Cmd {
     },
     /// Show the Workspace's Structure, Runs, and Items.
     Status,
+    /// Tell Temari never to organize an Item directly under the Workspace.
+    Exclude { name: String },
+    /// Remove an Exclusion, so Temari may organize the Item again.
+    Include { name: String },
 }
 
 #[derive(Subcommand)]
@@ -66,6 +70,13 @@ enum StructureCmd {
     /// Accept a Structure written as TOML.
     Accept {
         file: PathBuf,
+    },
+    /// Add a Destination to the accepted Structure.
+    Add {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        description: String,
     },
 }
 
@@ -125,6 +136,32 @@ fn real_main() -> Result<()> {
             store.set_structure(ws.id, &s)?;
             println!("Accepted {} Destinations.", s.destinations.len());
         }
+        Cmd::Structure {
+            action: StructureCmd::Add { name, description },
+        } => {
+            let ws = workspace::open(&store, &cli.workspace)?;
+            store.add_destination(
+                ws.id,
+                Destination {
+                    name: name.clone(),
+                    description,
+                },
+            )?;
+            println!("Added {name}. The next Run classifies Held Items again.");
+        }
+        Cmd::Exclude { name } => {
+            let ws = workspace::open(&store, &cli.workspace)?;
+            if workspace::exclude(&store, &ws, &name)? {
+                println!("Excluded {name}. Temari will not organize it, even if it is renamed.");
+            } else {
+                println!("{name} is already excluded.");
+            }
+        }
+        Cmd::Include { name } => {
+            let ws = workspace::open(&store, &cli.workspace)?;
+            workspace::include(&store, &ws, &name)?;
+            println!("Removed the Exclusion for {name}.");
+        }
         Cmd::Run { dry_run, yes, now } => {
             let ws = workspace::open(&store, &cli.workspace)?;
             let recovered = recover(&store, &ws)?;
@@ -176,10 +213,11 @@ fn real_main() -> Result<()> {
             let items = workspace::scan(&store, &ws, Readiness::default())?;
             let count = |st| items.iter().filter(|i| i.state == st).count();
             println!(
-                "Items: {} eligible, {} waiting, {} moved back",
+                "Items: {} eligible, {} waiting, {} moved back, {} excluded",
                 count(State::Eligible),
                 count(State::Waiting),
-                count(State::MovedBack)
+                count(State::MovedBack),
+                count(State::Excluded)
             );
             for r in store.runs(ws.id)? {
                 let moves = store.moves_of_run(r.id)?;
@@ -210,11 +248,12 @@ fn run(
         .map(|d| d.name)
         .collect();
     println!(
-        "Plan: {} moves, {} held, {} waiting, {} moved back.",
+        "Plan: {} moves, {} held, {} waiting, {} moved back, {} excluded.",
         plan.moves.len(),
         plan.held.len(),
         plan.waiting.len(),
-        plan.moved_back.len()
+        plan.moved_back.len(),
+        plan.excluded.len()
     );
     let mut approved: Vec<PlannedMove> = Vec::new();
     for group in plan.groups(&order) {
@@ -253,6 +292,9 @@ fn run(
         if plan.held.len() > 10 {
             println!("  … and {} more", plan.held.len() - 10);
         }
+        println!(
+            "Add a Destination with `structure add` to classify them again, or `exclude` them."
+        );
     }
     if dry_run || approved.is_empty() {
         println!("\nNothing moved.");

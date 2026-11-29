@@ -23,13 +23,14 @@ pub struct HeldItem {
     pub judgement: Judgement,
 }
 
-/// The moves proposed for one Run, plus the Items held and still waiting.
+/// The moves proposed for one Run, plus the Items it leaves alone and why.
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
     pub moves: Vec<PlannedMove>,
     pub held: Vec<HeldItem>,
     pub waiting: Vec<ScannedItem>,
     pub moved_back: Vec<ScannedItem>,
+    pub excluded: Vec<ScannedItem>,
 }
 
 /// All moves of a Plan that go to the same Destination.
@@ -73,6 +74,7 @@ pub fn make_plan(
             State::Eligible => eligible.push(item),
             State::Waiting => plan.waiting.push(item),
             State::MovedBack => plan.moved_back.push(item),
+            State::Excluded => plan.excluded.push(item),
         }
     }
     let facts: Vec<_> = eligible.iter().map(ScannedItem::facts).collect();

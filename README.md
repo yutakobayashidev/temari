@@ -17,11 +17,16 @@ temari -w ~/Downloads run --dry-run          # see the Plan
 temari -w ~/Downloads run                    # approve each Move Group, then move
 temari -w ~/Downloads undo                   # undo the latest Run
 temari -w ~/Downloads status
+temari -w ~/Downloads exclude taxes.pdf      # never organize this Item, even after a rename
+temari -w ~/Downloads include taxes.pdf      # remove that Exclusion
+temari -w ~/Downloads structure add --name メモ --description "テキストのメモ"
 ```
+
+Held Items stay in place and are classified again on every Run, so a Destination added with `structure add` is offered to them on the next Run. Destinations can be added but not yet renamed or removed.
 
 Folders that were already in the Workspace at handover are never touched. New files wait until they have been seen for a day and unchanged for ten minutes; `run --now` skips the wait. Organized Items go to `Temari Library/` inside the Workspace. Records live in `$XDG_STATE_HOME/temari` on Linux and `~/Library/Application Support/temari` on macOS, or in `$TEMARI_STATE_DIR`.
 
-Not built yet: answering Questions about Held Items, Automatic Organization, Content Reading, and continuing a Stopped Run.
+Not built yet: answering Questions about Held Items, renaming or removing Destinations, Automatic Organization, Content Reading, and continuing a Stopped Run.
 
 ## Development
 
