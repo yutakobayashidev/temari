@@ -44,6 +44,8 @@ pub struct WorkspaceRecord {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MoveState {
+    /// Approved and not started yet; a Stopped Run keeps these to continue.
+    Planned,
     Intended,
     Done,
     Skipped,
@@ -53,6 +55,7 @@ pub enum MoveState {
 impl MoveState {
     fn as_str(self) -> &'static str {
         match self {
+            MoveState::Planned => "planned",
             MoveState::Intended => "intended",
             MoveState::Done => "done",
             MoveState::Skipped => "skipped",
@@ -61,6 +64,7 @@ impl MoveState {
     }
     fn parse(s: &str) -> Result<Self> {
         Ok(match s {
+            "planned" => MoveState::Planned,
             "intended" => MoveState::Intended,
             "done" => MoveState::Done,
             "skipped" => MoveState::Skipped,
@@ -734,6 +738,14 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_run_state(&self, run: i64, state: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE runs SET state = ?1 WHERE id = ?2",
+            params![state, run],
+        )?;
+        Ok(())
+    }
+
     pub fn runs(&self, ws: i64) -> Result<Vec<RunRecord>> {
         let mut st = self.conn.prepare(
             "SELECT id, started_at, state FROM runs WHERE workspace_id = ?1 ORDER BY id",
@@ -768,43 +780,39 @@ impl Store {
         Ok(rows)
     }
 
-    /// Records an intended move. The row is committed before this returns, so
-    /// it survives a crash during the move that follows (ADR 0003).
-    pub fn record_intended(&self, m: &MoveRecord) -> Result<i64> {
-        self.conn.execute(
-            "INSERT INTO moves (run_id, dev, ino, size, mtime_ns, src, dst, destination, state, reason, fingerprint)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'intended', NULL, ?9)",
-            params![
-                m.run_id,
-                m.file.dev as i64,
-                m.file.ino as i64,
-                m.stamp.size as i64,
-                m.stamp.mtime_ns,
-                m.src,
-                m.dst,
-                m.destination,
-                m.fingerprint.map(|f| f.to_vec()),
-            ],
-        )?;
-        Ok(self.conn.last_insert_rowid())
+    /// Records every approved move of a Run as planned, in one transaction,
+    /// before the first move happens. Returns the new ids in order.
+    pub fn record_planned(&self, moves: &[MoveRecord]) -> Result<Vec<i64>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut ids = Vec::with_capacity(moves.len());
+        for m in moves {
+            tx.execute(
+                "INSERT INTO moves (run_id, dev, ino, size, mtime_ns, src, dst, destination, state, reason, fingerprint)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'planned', NULL, NULL)",
+                params![
+                    m.run_id,
+                    m.file.dev as i64,
+                    m.file.ino as i64,
+                    m.stamp.size as i64,
+                    m.stamp.mtime_ns,
+                    m.src,
+                    m.dst,
+                    m.destination,
+                ],
+            )?;
+            ids.push(tx.last_insert_rowid());
+        }
+        tx.commit()?;
+        Ok(ids)
     }
 
-    /// Records a planned move that was not performed.
-    pub fn record_skipped(&self, m: &MoveRecord, reason: &str) -> Result<()> {
+    /// Marks a planned move as intended with the Item's fingerprint. The update
+    /// is committed before this returns, so it survives a crash during the move
+    /// that follows (ADR 0003).
+    pub fn mark_intended(&self, id: i64, fingerprint: [u8; 32]) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO moves (run_id, dev, ino, size, mtime_ns, src, dst, destination, state, reason, fingerprint)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'skipped', ?9, NULL)",
-            params![
-                m.run_id,
-                m.file.dev as i64,
-                m.file.ino as i64,
-                m.stamp.size as i64,
-                m.stamp.mtime_ns,
-                m.src,
-                m.dst,
-                m.destination,
-                reason,
-            ],
+            "UPDATE moves SET state = 'intended', reason = NULL, fingerprint = ?1 WHERE id = ?2",
+            params![fingerprint.to_vec(), id],
         )?;
         Ok(())
     }
@@ -819,6 +827,17 @@ impl Store {
 
     pub fn moves_of_run(&self, run: i64) -> Result<Vec<MoveRecord>> {
         self.query_moves("WHERE run_id = ?1 ORDER BY id", params![run])
+    }
+
+    /// A move of this Workspace, by id.
+    pub fn move_by_id(&self, ws: i64, id: i64) -> Result<Option<MoveRecord>> {
+        Ok(self
+            .query_moves(
+                "WHERE id = ?1 AND run_id IN (SELECT id FROM runs WHERE workspace_id = ?2)",
+                params![id, ws],
+            )?
+            .into_iter()
+            .next())
     }
 
     /// Moves in this Workspace that are still in effect and came from `src`.

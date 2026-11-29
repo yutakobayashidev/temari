@@ -1,6 +1,5 @@
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
 use temari_core::classify::{Classifier, ItemFacts, Judgement, Thresholds};
@@ -273,7 +272,7 @@ fn questions_close_when_items_leave_or_are_excluded() {
         ["notes.txt"],
         "a planned move alone closes nothing"
     );
-    apply(&fx.store, &fx.ws, &plan.moves, &AtomicBool::new(false)).unwrap();
+    apply(&fx.store, &fx.ws, &plan.moves, &|| false).unwrap();
     assert_eq!(fx.store.open_question_count(fx.ws.id).unwrap(), 0);
 }
 

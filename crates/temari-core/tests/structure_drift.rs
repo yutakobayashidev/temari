@@ -1,12 +1,11 @@
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
 use temari_core::classify::{Classifier, ItemFacts, Judgement, Thresholds};
 use temari_core::drift::{self, Drift, DriftKind, DriftOutcome};
 use temari_core::plan::{HoldReason, Plan, PlannedMove, make_plan};
-use temari_core::run::{apply, undo_run};
+use temari_core::run::{apply, continue_run, undo_run};
 use temari_core::store::{DriftQuestionRecord, Store, WorkspaceRecord};
 use temari_core::structure::{Destination, Structure};
 use temari_core::workspace::{self, LIBRARY, Readiness, State};
@@ -75,7 +74,7 @@ impl Fixture {
             )
             .unwrap();
         let plan = make_plan(&store, &ws, &Fake, Thresholds::MANUAL, NOW).unwrap();
-        let report = apply(&store, &ws, &plan.moves, &AtomicBool::new(false)).unwrap();
+        let report = apply(&store, &ws, &plan.moves, &|| false).unwrap();
         assert_eq!(report.done, 1);
         fs::write(root.join("second.pdf"), "second").unwrap();
         Fixture {
@@ -126,7 +125,7 @@ impl Fixture {
         assert!(plan.drifts.is_empty(), "{:?}", plan.drifts);
         assert_eq!(plan.moves.len(), 1, "{:?}", plan.held);
         assert_eq!(plan.moves[0].dst, format!("{LIBRARY}/{dst}"));
-        apply(&self.store, &self.ws, &plan.moves, &AtomicBool::new(false)).unwrap();
+        apply(&self.store, &self.ws, &plan.moves, &|| false).unwrap();
         assert!(self.root.join(LIBRARY).join(dst).exists());
         assert_eq!(self.store.open_question_count(self.ws.id).unwrap(), 0);
     }
@@ -170,11 +169,28 @@ fn a_plan_approved_before_the_rename_does_not_recreate_the_folder() {
     assert_eq!(plan.moves.len(), 1);
     fx.rename_in_library("書類", "Docs");
 
-    let report = apply(&fx.store, &fx.ws, &plan.moves, &AtomicBool::new(false)).unwrap();
+    let report = apply(&fx.store, &fx.ws, &plan.moves, &|| false).unwrap();
     assert_eq!(report.done, 0);
     assert_eq!(report.skipped.len(), 1, "it becomes a Skipped Move");
     assert!(fx.root.join("second.pdf").exists());
     assert!(!fx.lib("書類").exists());
+}
+
+#[test]
+fn continuing_a_stopped_run_skips_moves_into_a_drifted_destination() {
+    let fx = Fixture::organized();
+    let plan = fx.plan();
+    assert_eq!(plan.moves.len(), 1);
+    let stopped = apply(&fx.store, &fx.ws, &plan.moves, &|| true).unwrap();
+    assert!(stopped.stopped);
+    fx.rename_in_library("書類", "Docs");
+
+    let report = continue_run(&fx.store, &fx.ws, None, &|| false).unwrap();
+    assert_eq!(report.run_id, stopped.run_id);
+    assert_eq!(report.done, 0);
+    assert_eq!(report.skipped.len(), 1, "it becomes a Skipped Move");
+    assert!(fx.root.join("second.pdf").exists());
+    assert!(!fx.lib("書類").exists(), "the old name is not made again");
 }
 
 #[test]
@@ -333,7 +349,7 @@ fn a_folder_renamed_to_another_destination_name_is_not_used_for_it() {
         destination: "写真".into(),
         dst: format!("{LIBRARY}/写真/photo.jpg"),
     };
-    let report = apply(&fx.store, &fx.ws, &[to_photos], &AtomicBool::new(false)).unwrap();
+    let report = apply(&fx.store, &fx.ws, &[to_photos], &|| false).unwrap();
     assert_eq!(report.done, 0, "書類's folder does not take 写真's Items");
     assert!(fx.root.join("photo.jpg").exists());
 }

@@ -2,9 +2,8 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::drift;
 use crate::identity::{FileId, Stamp, fingerprint};
@@ -22,14 +21,14 @@ pub struct RunReport {
     pub stopped: bool,
 }
 
-/// Applies approved moves in one Run. Each move is checked just before it
-/// happens, recorded as intended, performed, and recorded as done. `stop` is
-/// checked before each move; when set, the Run becomes a Stopped Run.
+/// Applies approved moves in one Run. Every approved move is recorded as
+/// planned before the first one happens, so a Stopped Run knows what is left.
+/// `stop` is asked before each move; when set, the Run becomes a Stopped Run.
 pub fn apply(
     store: &Store,
     ws: &WorkspaceRecord,
     approved: &[PlannedMove],
-    stop: &AtomicBool,
+    stop: &dyn Fn() -> bool,
 ) -> Result<RunReport> {
     apply_as(store, ws, approved, stop, "manual")
 }
@@ -39,22 +38,15 @@ pub(crate) fn apply_as(
     store: &Store,
     ws: &WorkspaceRecord,
     approved: &[PlannedMove],
-    stop: &AtomicBool,
+    stop: &dyn Fn() -> bool,
     kind: &str,
 ) -> Result<RunReport> {
     let _lock = store.lock(ws)?;
     recover_locked(store, ws)?;
     let run_id = store.begin_run(ws.id, kind, now_secs())?;
-    let mut report = RunReport {
-        run_id,
-        ..Default::default()
-    };
-    for m in approved {
-        if stop.load(Ordering::SeqCst) {
-            report.stopped = true;
-            break;
-        }
-        let mut rec = MoveRecord {
+    let planned: Vec<MoveRecord> = approved
+        .iter()
+        .map(|m| MoveRecord {
             id: 0,
             run_id,
             file: m.item.file,
@@ -62,34 +54,102 @@ pub(crate) fn apply_as(
             src: m.item.name.clone(),
             dst: m.dst.clone(),
             destination: m.destination.clone(),
-            state: MoveState::Intended,
+            state: MoveState::Planned,
             reason: None,
             fingerprint: None,
-        };
-        let reason = match revalidate(&ws.path, &rec) {
+        })
+        .collect();
+    store.record_planned(&planned)?;
+    execute(store, ws, run_id, stop)
+}
+
+/// Continues a Stopped Run (the latest one with moves left, or `run`) by
+/// performing its remaining planned moves.
+pub fn continue_run(
+    store: &Store,
+    ws: &WorkspaceRecord,
+    run: Option<i64>,
+    stop: &dyn Fn() -> bool,
+) -> Result<RunReport> {
+    let _lock = store.lock(ws)?;
+    recover_locked(store, ws)?;
+    let has_planned = |id: i64| -> Result<bool> {
+        Ok(store
+            .moves_of_run(id)?
+            .iter()
+            .any(|m| m.state == MoveState::Planned))
+    };
+    let runs = store.runs(ws.id)?;
+    let run_id = match run {
+        Some(id) => {
+            let Some(r) = runs.iter().find(|r| r.id == id) else {
+                bail!("Run {id} does not belong to this Workspace");
+            };
+            if r.state != "stopped" || !has_planned(id)? {
+                bail!("Run {id} is not a Stopped Run with moves left");
+            }
+            id
+        }
+        None => {
+            let mut found = None;
+            for r in runs.iter().rev().filter(|r| r.state == "stopped") {
+                if has_planned(r.id)? {
+                    found = Some(r.id);
+                    break;
+                }
+            }
+            found.context("there is no Stopped Run with moves left")?
+        }
+    };
+    store.set_run_state(run_id, "running")?;
+    execute(store, ws, run_id, stop)
+}
+
+/// Performs the planned moves of a Run in order. Each move is checked just
+/// before it happens, recorded as intended, performed, and recorded as done.
+fn execute(
+    store: &Store,
+    ws: &WorkspaceRecord,
+    run_id: i64,
+    stop: &dyn Fn() -> bool,
+) -> Result<RunReport> {
+    let mut report = RunReport {
+        run_id,
+        ..Default::default()
+    };
+    let planned: Vec<MoveRecord> = store
+        .moves_of_run(run_id)?
+        .into_iter()
+        .filter(|m| m.state == MoveState::Planned)
+        .collect();
+    for rec in planned {
+        if stop() {
+            report.stopped = true;
+            break;
+        }
+        let reason = match revalidate(store, ws, &rec)? {
             Some(reason) => Some(reason.to_string()),
             None => drift::blocked(store, ws, &rec.destination)?,
         };
         if let Some(reason) = reason {
-            store.record_skipped(&rec, &reason)?;
+            store.set_move_state(rec.id, MoveState::Skipped, Some(&reason))?;
             report.skipped.push((rec.src, reason));
             continue;
         }
         let src = ws.path.join(&rec.src);
         let dst = ws.path.join(&rec.dst);
-        rec.fingerprint = Some(fingerprint(&src)?);
         ensure_dirs(store, ws, run_id, &rec.dst)?;
         drift::remember(store, ws, &rec.destination)?;
-        let id = store.record_intended(&rec)?;
+        store.mark_intended(rec.id, fingerprint(&src)?)?;
         match rename_noreplace(&src, &dst) {
             Ok(()) => {
-                store.set_move_state(id, MoveState::Done, None)?;
+                store.set_move_state(rec.id, MoveState::Done, None)?;
                 store.close_question(ws.id, rec.file, "the Item was moved", now_secs())?;
                 report.done += 1;
             }
             Err(e) => {
                 let reason = format!("move failed: {e}");
-                store.set_move_state(id, MoveState::Skipped, Some(&reason))?;
+                store.set_move_state(rec.id, MoveState::Skipped, Some(&reason))?;
                 report.skipped.push((rec.src, reason));
             }
         }
@@ -104,7 +164,16 @@ pub(crate) fn apply_as(
 }
 
 /// Why a move must not happen now, if it must not (ADR 0002).
-fn revalidate(root: &Path, m: &MoveRecord) -> Option<&'static str> {
+fn revalidate(store: &Store, ws: &WorkspaceRecord, m: &MoveRecord) -> Result<Option<&'static str>> {
+    // A Stopped Run can be continued long after approval, so the user may
+    // have excluded the Item in the meantime.
+    if store.is_excluded(ws.id, m.file)? {
+        return Ok(Some("the Item was excluded after approval"));
+    }
+    Ok(check_disk(&ws.path, m))
+}
+
+fn check_disk(root: &Path, m: &MoveRecord) -> Option<&'static str> {
     let Ok(meta) = fs::symlink_metadata(root.join(&m.src)) else {
         return Some("the Item is no longer where it was");
     };
@@ -150,7 +219,7 @@ fn ensure_dirs(store: &Store, ws: &WorkspaceRecord, run: i64, dst_rel: &str) -> 
 }
 
 /// Settles moves left `intended` by an interrupted Run by checking the disk,
-/// and marks interrupted Runs as stopped.
+/// and marks interrupted Runs as stopped if they still have planned moves.
 pub fn recover(store: &Store, ws: &WorkspaceRecord) -> Result<usize> {
     let _lock = store.lock(ws)?;
     recover_locked(store, ws)
@@ -179,7 +248,12 @@ fn recover_locked(store: &Store, ws: &WorkspaceRecord) -> Result<usize> {
         }
     }
     for run in store.running_runs(ws.id)? {
-        store.finish_run(run, "stopped", now_secs())?;
+        let left = store
+            .moves_of_run(run)?
+            .iter()
+            .any(|m| m.state == MoveState::Planned);
+        let state = if left { "stopped" } else { "finished" };
+        store.finish_run(run, state, now_secs())?;
     }
     Ok(pending.len())
 }
@@ -193,7 +267,8 @@ pub struct UndoReport {
 }
 
 /// Returns every move of a Run, newest first, and removes Destinations the Run
-/// created if they are left empty.
+/// created if they are left empty. Moves a Stopped Run still had planned are
+/// dropped, so the Run can no longer be continued.
 pub fn undo_run(store: &Store, ws: &WorkspaceRecord, run: i64) -> Result<UndoReport> {
     let _lock = store.lock(ws)?;
     recover_locked(store, ws)?;
@@ -202,47 +277,98 @@ pub fn undo_run(store: &Store, ws: &WorkspaceRecord, run: i64) -> Result<UndoRep
         bail!("Run {run} has no moves");
     }
     let mut report = UndoReport::default();
+    for m in moves.iter().filter(|m| m.state == MoveState::Planned) {
+        store.set_move_state(
+            m.id,
+            MoveState::Skipped,
+            Some("the Run was undone before this move"),
+        )?;
+    }
     for m in moves.iter().rev().filter(|m| m.state == MoveState::Done) {
-        let dst = ws.path.join(&m.dst);
-        let src = ws.path.join(&m.src);
-        let here = fs::symlink_metadata(&dst).ok().map(|x| FileId::of(&x));
-        if here != Some(m.file) {
-            report.kept.push((
-                m.src.clone(),
-                "the Item is no longer where Temari put it".into(),
-            ));
-            continue;
-        }
-        if fs::symlink_metadata(&src).is_ok() {
-            report.kept.push((
-                m.src.clone(),
-                "something else now occupies the original place".into(),
-            ));
-            continue;
-        }
-        if let Err(e) = rename_noreplace(&dst, &src) {
-            report
-                .kept
-                .push((m.src.clone(), format!("could not move back: {e}")));
-            continue;
-        }
-        store.set_move_state(m.id, MoveState::Undone, None)?;
-        report.returned += 1;
+        undo_one(store, ws, m, &mut report)?;
     }
     for dir in store.run_dirs(run)? {
-        let path = ws.path.join(&dir);
-        let here = fs::symlink_metadata(&path).ok().map(|x| FileId::of(&x));
-        if fs::remove_dir(&path).is_ok() {
+        if remove_run_dir(store, ws, &dir)? {
             report.removed_dirs += 1;
-            // Temari removed this Destination's folder, so it is not Drift.
-            if let Some(name) = here
-                .map(|id| store.destination_of_folder(ws.id, id))
-                .transpose()?
-                .flatten()
-            {
-                store.forget_destination_folder(ws.id, &name)?;
+        }
+    }
+    Ok(report)
+}
+
+/// Removes a folder a Run created if it is empty, and reports whether it did.
+fn remove_run_dir(store: &Store, ws: &WorkspaceRecord, dir: &str) -> Result<bool> {
+    let path = ws.path.join(dir);
+    let here = fs::symlink_metadata(&path).ok().map(|x| FileId::of(&x));
+    if fs::remove_dir(&path).is_err() {
+        return Ok(false);
+    }
+    // Temari removed this Destination's folder, so it is not Drift.
+    if let Some(name) = here
+        .map(|id| store.destination_of_folder(ws.id, id))
+        .transpose()?
+        .flatten()
+    {
+        store.forget_destination_folder(ws.id, &name)?;
+    }
+    Ok(true)
+}
+
+/// Returns a single move, leaving the other moves of its Run in place, and
+/// removes Destinations its Run created that this leaves empty.
+pub fn undo_move(store: &Store, ws: &WorkspaceRecord, id: i64) -> Result<UndoReport> {
+    let _lock = store.lock(ws)?;
+    recover_locked(store, ws)?;
+    let m = store
+        .move_by_id(ws.id, id)?
+        .with_context(|| format!("move {id} does not belong to this Workspace"))?;
+    if m.state != MoveState::Done {
+        bail!("move {id} is not in effect");
+    }
+    let mut report = UndoReport::default();
+    undo_one(store, ws, &m, &mut report)?;
+    if report.returned == 1 {
+        let parents: Vec<&Path> = Path::new(&m.dst).ancestors().skip(1).collect();
+        for dir in store.run_dirs(m.run_id)? {
+            if parents.contains(&Path::new(&dir)) && remove_run_dir(store, ws, &dir)? {
+                report.removed_dirs += 1;
             }
         }
     }
     Ok(report)
+}
+
+/// Moves one Item back if it is still where Temari put it and its original
+/// place is free.
+fn undo_one(
+    store: &Store,
+    ws: &WorkspaceRecord,
+    m: &MoveRecord,
+    report: &mut UndoReport,
+) -> Result<()> {
+    let dst = ws.path.join(&m.dst);
+    let src = ws.path.join(&m.src);
+    let here = fs::symlink_metadata(&dst).ok().map(|x| FileId::of(&x));
+    if here != Some(m.file) {
+        report.kept.push((
+            m.src.clone(),
+            "the Item is no longer where Temari put it".into(),
+        ));
+        return Ok(());
+    }
+    if fs::symlink_metadata(&src).is_ok() {
+        report.kept.push((
+            m.src.clone(),
+            "something else now occupies the original place".into(),
+        ));
+        return Ok(());
+    }
+    if let Err(e) = rename_noreplace(&dst, &src) {
+        report
+            .kept
+            .push((m.src.clone(), format!("could not move back: {e}")));
+        return Ok(());
+    }
+    store.set_move_state(m.id, MoveState::Undone, None)?;
+    report.returned += 1;
+    Ok(())
 }
