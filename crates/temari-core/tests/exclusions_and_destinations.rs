@@ -2,8 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use temari_core::classify::{Classifier, ItemFacts, Judgement, Thresholds};
-use temari_core::plan::make_plan;
+use temari_core::classify::{Classifier, ItemFacts, Judgement};
+use temari_core::plan::{RunKind, make_plan};
 use temari_core::store::Store;
 use temari_core::structure::{Destination, MAX_DESTINATIONS, Structure};
 use temari_core::workspace::{self, Readiness, State};
@@ -97,7 +97,7 @@ fn excluded_items_stay_out_of_the_plan_even_when_the_classifier_is_sure() {
     let fx = fixture(&["keep.pdf", "invoice.pdf"], &["書類"]);
     assert!(workspace::exclude(&fx.store, &fx.ws, "keep.pdf").unwrap());
 
-    let plan = make_plan(&fx.store, &fx.ws, &AlwaysSure, Thresholds::MANUAL, NOW).unwrap();
+    let plan = make_plan(&fx.store, &fx.ws, &AlwaysSure, RunKind::Manual, NOW).unwrap();
     assert_eq!(
         plan.moves
             .iter()
@@ -118,7 +118,7 @@ fn an_exclusion_survives_renaming_the_item() {
     let items = workspace::scan(&fx.store, &fx.ws, NOW).unwrap();
     assert_eq!(names(&items), ["renamed.pdf"]);
     assert_eq!(items[0].state, State::Excluded);
-    let plan = make_plan(&fx.store, &fx.ws, &AlwaysSure, Thresholds::MANUAL, NOW).unwrap();
+    let plan = make_plan(&fx.store, &fx.ws, &AlwaysSure, RunKind::Manual, NOW).unwrap();
     assert!(plan.moves.is_empty());
 }
 
@@ -133,7 +133,7 @@ fn including_an_item_lets_it_be_planned_again() {
     workspace::include(&fx.store, &fx.ws, "keep.pdf").unwrap();
     assert!(workspace::include(&fx.store, &fx.ws, "keep.pdf").is_err());
 
-    let plan = make_plan(&fx.store, &fx.ws, &AlwaysSure, Thresholds::MANUAL, NOW).unwrap();
+    let plan = make_plan(&fx.store, &fx.ws, &AlwaysSure, RunKind::Manual, NOW).unwrap();
     assert_eq!(plan.moves.len(), 1);
 }
 
@@ -156,7 +156,7 @@ fn only_items_directly_under_the_workspace_can_be_excluded() {
 #[test]
 fn adding_a_destination_classifies_held_items_again() {
     let mut fx = fixture(&["notes.txt"], &["書類"]);
-    let plan = make_plan(&fx.store, &fx.ws, &NeedsMemo, Thresholds::MANUAL, NOW).unwrap();
+    let plan = make_plan(&fx.store, &fx.ws, &NeedsMemo, RunKind::Manual, NOW).unwrap();
     assert_eq!(plan.held.len(), 1);
     assert_eq!(plan.held[0].item.name, "notes.txt");
 
@@ -168,7 +168,7 @@ fn adding_a_destination_classifies_held_items_again() {
         structure(&["書類", "メモ"]),
         "the new Destination goes last and nothing else changes"
     );
-    let plan = make_plan(&fx.store, &fx.ws, &NeedsMemo, Thresholds::MANUAL, NOW).unwrap();
+    let plan = make_plan(&fx.store, &fx.ws, &NeedsMemo, RunKind::Manual, NOW).unwrap();
     assert!(plan.held.is_empty());
     assert_eq!(plan.moves.len(), 1);
     assert_eq!(plan.moves[0].destination, "メモ");

@@ -6,9 +6,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use temari_core::classify::{Classifier, ItemFacts, Judgement, Thresholds};
+use temari_core::classify::{Classifier, ItemFacts, Judgement};
 use temari_core::drift::{self, DriftKind, DriftOutcome};
-use temari_core::plan::make_plan;
+use temari_core::plan::{RunKind, make_plan};
 use temari_core::run::{apply, continue_run, undo_move, undo_run};
 use temari_core::store::{MoveState, Store, WorkspaceRecord};
 use temari_core::structure::{Destination, Structure};
@@ -76,7 +76,7 @@ fn fixture(files: &[&str]) -> Fixture {
 
 /// Organizes every eligible Item and returns the Run id.
 fn organize(store: &Store, ws: &WorkspaceRecord) -> i64 {
-    let plan = make_plan(store, ws, &AlwaysSure, Thresholds::MANUAL, NOW).unwrap();
+    let plan = make_plan(store, ws, &AlwaysSure, RunKind::Manual, NOW).unwrap();
     apply(store, ws, &plan.moves, &|| false).unwrap().run_id
 }
 
@@ -155,7 +155,7 @@ fn a_copied_workspace_keeps_its_structure_and_runs_after_reconnecting() {
 #[test]
 fn a_stopped_run_from_before_reconnecting_can_be_neither_continued_nor_undone() {
     let mut fx = fixture(&["invoice.pdf", "receipt.pdf"]);
-    let plan = make_plan(&fx.store, &fx.ws, &AlwaysSure, Thresholds::MANUAL, NOW).unwrap();
+    let plan = make_plan(&fx.store, &fx.ws, &AlwaysSure, RunKind::Manual, NOW).unwrap();
     let report = apply(&fx.store, &fx.ws, &plan.moves, &stop_after(1)).unwrap();
     assert!(report.stopped);
     let copy = fx.tmp.path().join("Copy");
@@ -323,7 +323,7 @@ fn a_destination_renamed_before_reconnecting_stays_in_drift() {
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].1.kind, DriftKind::Missing);
     fs::write(copy.join("receipt.pdf"), "receipt").unwrap();
-    let plan = make_plan(&fx.store, &ws, &AlwaysSure, Thresholds::MANUAL, NOW).unwrap();
+    let plan = make_plan(&fx.store, &ws, &AlwaysSure, RunKind::Manual, NOW).unwrap();
     assert!(plan.moves.is_empty());
     assert!(!copy.join("Temari Library/書類").exists());
 
@@ -430,4 +430,57 @@ fn a_chosen_candidate_is_the_only_workspace_reconnected() {
     copy_tree(&fx.root, &copy_b);
     let r = workspace::prepare_reconnect(&fx.store, &copy_b, &fx.root, None).unwrap();
     assert_eq!(r.ws.id, b.id);
+}
+
+#[test]
+fn a_workspace_with_moves_is_not_reconnected_to_a_folder_without_a_library() {
+    let fx = fixture(&["invoice.pdf"]);
+    organize(&fx.store, &fx.ws);
+    let unrelated = fx.tmp.path().join("Photos");
+    fs::create_dir(&unrelated).unwrap();
+    fs::create_dir(unrelated.join("2026")).unwrap();
+    fs::write(unrelated.join("beach.jpg"), "beach").unwrap();
+
+    let err = workspace::prepare_reconnect(&fx.store, &unrelated, &fx.root, None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Temari Library"), "{err}");
+    assert!(err.contains("a copy of that Workspace"), "{err}");
+
+    // Nothing changed: the Workspace is still where it was.
+    assert_eq!(workspace::open(&fx.store, &fx.root).unwrap().id, fx.ws.id);
+    assert!(workspace::open(&fx.store, &unrelated).is_err());
+    assert!(fx.root.join("Temari Library/書類/invoice.pdf").exists());
+    assert_eq!(fs::read_dir(&unrelated).unwrap().count(), 2);
+}
+
+#[test]
+fn a_workspace_without_moves_is_reconnected_to_a_folder_without_a_library() {
+    let mut fx = fixture(&["invoice.pdf"]);
+    let moved = fx.tmp.path().join("Moved");
+    copy_tree(&fx.root, &moved);
+    fs::remove_dir_all(&fx.root).unwrap();
+    assert!(!moved.join("Temari Library").exists());
+
+    let r = workspace::prepare_reconnect(&fx.store, &moved, &fx.root, None).unwrap();
+    let ws = workspace::reconnect(&mut fx.store, r).unwrap();
+    assert_eq!(ws.id, fx.ws.id);
+    assert_eq!(workspace::open(&fx.store, &moved).unwrap().id, ws.id);
+}
+
+#[test]
+fn a_workspace_whose_moves_were_all_undone_needs_no_library() {
+    let mut fx = fixture(&["invoice.pdf"]);
+    let run = organize(&fx.store, &fx.ws);
+    undo_run(&fx.store, &fx.ws, run).unwrap();
+    assert!(
+        !fx.root.join("Temari Library").exists(),
+        "undoing removed the empty Library"
+    );
+    let copy = fx.tmp.path().join("Copy");
+    copy_tree(&fx.root, &copy);
+
+    let r = workspace::prepare_reconnect(&fx.store, &copy, &fx.root, None).unwrap();
+    let ws = workspace::reconnect(&mut fx.store, r).unwrap();
+    assert_eq!(ws.id, fx.ws.id);
 }

@@ -6,6 +6,12 @@ How the user makes the decisions Temari leaves to them, without a graphical inte
 
 A manual Run presents its Plan one Move Group at a time. For each Move Group the user chooses to approve it, decline it, or inspect it. Inspecting opens the Move Group's moves in `$EDITOR`, one per line; deleting a line drops that move, and saving returns to the same choice. Nothing moves until every Move Group has been decided.
 
+Moves whose Destination was settled by Content Reading carry the `[contents]` mark, and the Plan's summary counts them, so the user can tell them from moves settled by name before approving.
+
+## Allowing Content Reading
+
+`content enable` allows manual Runs in the Workspace to send a short local excerpt of Items whose names settle nothing, and says what is read and what is sent. `content disable` stops it. `status` shows whether it is on ([ADR 0010](adr/0010-read-a-short-local-excerpt-of-held-items-with-per-workspace-consent.md)).
+
 ## Stopping, continuing, and undoing
 
 Ctrl-C during the moves stops before the next move. Every approved move was recorded before the first one happened, so the Stopped Run knows which moves are left. `run --continue` performs them, checking each Item just before it moves; `--run <id>` picks a Stopped Run other than the latest. `undo` returns every move of a Run, and `undo --move <id>` returns one move and leaves the rest of its Run in place. `status` lists Stopped Runs with the number of moves left, and the id of every move in effect.
@@ -14,10 +20,14 @@ Ctrl-C during the moves stops before the next move. Every approved move was reco
 
 A command lists open Questions one at a time and offers the answers that fit each Question, plus "later", which leaves it open. Questions about Structure Drift come first, because resolving them changes where Held Items may go. Each answer is kept as soon as it is given, so stopping partway loses nothing.
 
+## Permitting Automatic Organization
+
+`auto enable` grants the permission for the Workspace and `auto disable` withdraws it. `enable` refuses, with the reason, until a manual Run has finished and while Structure Drift is unresolved; after Drift, or after a Destination is renamed or removed, it refuses until another manual Run finishes. `status` shows "Automatic Organization: on", or "off" with the reason. The schedule runs `run --auto --all`, which prints one line per Workspace: what it moved, or why it was skipped.
+
 ## Learning about new Questions
 
-After an automatic Run that opens new Questions, Temari runs the configured notification command once with the number of new Questions (ADR 0009). The status command and the end of every manual Run also show how many Questions are open, and list Destinations in Structure Drift.
+After an automatic Run that opens new Questions, Temari runs the configured notification command (`TEMARI_NOTIFY_COMMAND`) once, with a title giving the number of new Questions and a message naming the Workspace (ADR 0009). The status command and the end of every manual Run also show how many Questions are open, and list Destinations in Structure Drift.
 
 ## Reconnecting a Workspace
 
-When a Workspace was copied or moved to another disk, the reconnect command names the folder it is in now and the path it had before. Before anything changes, Temari shows the old path, the number of Runs, the number of moves in effect, how many Exclusions carry over, and what the reconnection gives up, and asks the user to confirm. If more than one Workspace was recorded at the old path, nothing changes: Temari lists them, numbered, with when each was handed over and its Runs, and the user names one with `--candidate` ([ADR 0008](adr/0008-reconnect-a-workspace-by-rebuilding-records-that-depend-on-its-old-identity.md)).
+When a Workspace was copied or moved to another disk, the reconnect command names the folder it is in now and the path it had before. Before anything changes, Temari shows the old path, the number of Runs, the number of moves in effect, how many Exclusions carry over, and what the reconnection gives up, and asks the user to confirm. It refuses a folder without a Library when the Workspace has moves into the Library that are still in effect. If more than one Workspace was recorded at the old path, nothing changes: Temari lists them, numbered, with when each was handed over and its Runs, and the user names one with `--candidate` ([ADR 0008](adr/0008-reconnect-a-workspace-by-rebuilding-records-that-depend-on-its-old-identity.md)).

@@ -1,7 +1,8 @@
 //! Jev, a typed-decision model, as the classifier (ADR 0006).
 //!
-//! The question wording matches the name-only experiment, whose recorded
-//! responses set the default thresholds; change both together.
+//! The question wording matches the name-only experiment and, for Items with
+//! an excerpt, the Content Reading experiment. Their recorded responses set
+//! the default thresholds; change the wording and the thresholds together.
 
 use std::time::Duration;
 
@@ -56,32 +57,7 @@ impl Jev {
             .map(|d| d.description.as_str())
             .collect::<Vec<_>>()
             .join("; ");
-        let body = json!({
-            "model": self.model,
-            "state": {
-                "context": "利用者が整理を任せたフォルダにあるファイル",
-                "file_name": item.name,
-                "extension": item.extension,
-                "size_bytes": item.size,
-                "modified": item.modified,
-            },
-            "questions": {
-                "dest": {
-                    "type": "choice",
-                    "instructions": "このファイルを置くべき分類先はどれか。ファイルの情報だけから判断する。",
-                    "criteria": criteria,
-                },
-                "in_scope": {
-                    "type": "noul",
-                    "instructions": format!("このファイルを置く分類先を、ファイルの名前・拡張子・サイズから1つに決められる。分類先: {listing}"),
-                    "criteria": {
-                        "true": "名前や拡張子から、どれか1つの分類先にはっきり当てはまる",
-                        "false": "どの分類先かを決める手がかりが、名前・拡張子・サイズのどれにもない",
-                    },
-                },
-            },
-        })
-        .to_string();
+        let body = request(&self.model, item, &criteria, &listing).to_string();
         let mut last = None;
         for attempt in 0..4u32 {
             if attempt > 0 {
@@ -107,6 +83,65 @@ impl Jev {
     }
 }
 
+/// Builds the request for one Item. An Item with an excerpt is asked with the
+/// wording of the Content Reading experiment, which adds the excerpt to the
+/// state and lets both questions use it (ADR 0010).
+fn request(
+    model: &str,
+    item: &ItemFacts,
+    criteria: &serde_json::Map<String, Value>,
+    listing: &str,
+) -> Value {
+    let mut state = json!({
+        "context": "利用者が整理を任せたフォルダにあるファイル",
+        "file_name": item.name,
+        "extension": item.extension,
+        "size_bytes": item.size,
+        "modified": item.modified,
+    });
+    let (dest, scope, fits, no_clue) = match &item.excerpt {
+        None => (
+            "このファイルを置くべき分類先はどれか。ファイルの情報だけから判断する。".to_string(),
+            format!(
+                "このファイルを置く分類先を、ファイルの名前・拡張子・サイズから1つに決められる。分類先: {listing}"
+            ),
+            "名前や拡張子から、どれか1つの分類先にはっきり当てはまる",
+            "どの分類先かを決める手がかりが、名前・拡張子・サイズのどれにもない",
+        ),
+        Some(excerpt) => {
+            state["content_excerpt"] = Value::String(excerpt.clone());
+            (
+                "このファイルを置くべき分類先はどれか。ファイルの情報と中身の抜粋から判断する。"
+                    .to_string(),
+                format!(
+                    "このファイルを置く分類先を、ファイルの名前・拡張子・サイズと中身の抜粋から1つに決められる。分類先: {listing}"
+                ),
+                "名前や中身の抜粋から、どれか1つの分類先にはっきり当てはまる",
+                "どの分類先かを決める手がかりが、名前にも中身の抜粋にもない",
+            )
+        }
+    };
+    json!({
+        "model": model,
+        "state": state,
+        "questions": {
+            "dest": {
+                "type": "choice",
+                "instructions": dest,
+                "criteria": criteria,
+            },
+            "in_scope": {
+                "type": "noul",
+                "instructions": scope,
+                "criteria": {
+                    "true": fits,
+                    "false": no_clue,
+                },
+            },
+        },
+    })
+}
+
 fn parse(text: &str) -> Result<Judgement> {
     let v: Value = serde_json::from_str(text)?;
     let a = &v["answers"];
@@ -130,6 +165,53 @@ impl Classifier for Jev {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Map, Value};
+
+    use crate::classify::ItemFacts;
+
+    fn facts(excerpt: Option<&str>) -> ItemFacts {
+        ItemFacts {
+            name: "scan.pdf".into(),
+            extension: "pdf".into(),
+            size: 10,
+            modified: "2026-11-30".into(),
+            excerpt: excerpt.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn name_only_requests_carry_no_excerpt() {
+        let r = super::request("m", &facts(None), &Map::new(), "書類");
+        assert!(r["state"].get("content_excerpt").is_none());
+        let scope = r["questions"]["in_scope"]["instructions"].as_str().unwrap();
+        assert!(!scope.contains("中身"));
+    }
+
+    #[test]
+    fn excerpts_go_into_the_state_and_the_wording() {
+        let r = super::request("m", &facts(Some("請求書 2026年11月")), &Map::new(), "書類");
+        assert_eq!(
+            r["state"]["content_excerpt"],
+            Value::from("請求書 2026年11月")
+        );
+        assert_eq!(
+            r["questions"]["dest"]["instructions"],
+            Value::from(
+                "このファイルを置くべき分類先はどれか。ファイルの情報と中身の抜粋から判断する。"
+            )
+        );
+        assert_eq!(
+            r["questions"]["in_scope"]["instructions"],
+            Value::from(
+                "このファイルを置く分類先を、ファイルの名前・拡張子・サイズと中身の抜粋から1つに決められる。分類先: 書類"
+            )
+        );
+        assert_eq!(
+            r["questions"]["in_scope"]["criteria"]["false"],
+            Value::from("どの分類先かを決める手がかりが、名前にも中身の抜粋にもない")
+        );
+    }
+
     #[test]
     fn parses_responses() {
         let j = super::parse(r#"{"model":"jev-1.14.0","answers":{"dest":{"type":"choice","choice":"写真","confidence":0.97,"probabilities":{}},"in_scope":{"type":"noul","noul":0.8}}}"#).unwrap();

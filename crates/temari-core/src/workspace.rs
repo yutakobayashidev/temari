@@ -65,6 +65,7 @@ impl ScannedItem {
             extension,
             size: self.stamp.size,
             modified: time::date(self.stamp.mtime_ns.div_euclid(1_000_000_000)),
+            excerpt: None,
         }
     }
 }
@@ -181,12 +182,35 @@ pub fn prepare_reconnect(
     };
     let runs = store.runs(ws.id)?;
     let mut moves_in_effect = 0;
+    let mut moves_into_library = 0;
     for r in &runs {
-        moves_in_effect += store
-            .moves_of_run(r.id)?
-            .iter()
-            .filter(|m| m.state == MoveState::Done)
-            .count();
+        for m in store.moves_of_run(r.id)? {
+            match m.state {
+                MoveState::Done => {
+                    moves_in_effect += 1;
+                    moves_into_library += 1;
+                }
+                MoveState::Intended => moves_into_library += 1,
+                _ => {}
+            }
+        }
+    }
+    // The Library is made by the first move, so a folder without one cannot
+    // hold Items the Workspace moved; it is most likely the wrong folder.
+    let has_library = fs::symlink_metadata(path.join(&ws.library))
+        .map(|m| m.is_dir())
+        .unwrap_or(false);
+    if moves_into_library > 0 && !has_library {
+        bail!(
+            "{} has no {:?}, but {} Items were moved into the Library of the Workspace \
+             recorded at {}; check that {} is a copy of that Workspace or the folder it was \
+             moved to",
+            path.display(),
+            ws.library,
+            moves_into_library,
+            ws.path.display(),
+            path.display()
+        );
     }
     Ok(Reconnection {
         runs: runs.len(),
@@ -383,6 +407,12 @@ pub fn scan(store: &Store, ws: &WorkspaceRecord, readiness: Readiness) -> Result
     }
     items.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(items)
+}
+
+/// Allows or forbids Content Reading in the Workspace (ADR 0010). Returns
+/// whether the setting changed.
+pub fn set_content_reading(store: &Store, ws: &WorkspaceRecord, enabled: bool) -> Result<bool> {
+    store.set_content_reading(ws.id, enabled, now_secs())
 }
 
 /// Adds an Exclusion for the Item called `name` directly under the Workspace.
