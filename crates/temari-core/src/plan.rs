@@ -6,7 +6,9 @@ use std::path::Path;
 use anyhow::{Result, bail};
 
 use crate::classify::{Classifier, Judgement, Thresholds};
+use crate::questions;
 use crate::store::{Store, WorkspaceRecord};
+use crate::time::now_secs;
 use crate::workspace::{self, Readiness, ScannedItem, State};
 
 #[derive(Clone, Debug)]
@@ -24,6 +26,7 @@ pub struct HeldItem {
 }
 
 /// The moves proposed for one Run, plus the Items it leaves alone and why.
+/// Making a Plan opens a Question for each Held Item that has none open.
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
     pub moves: Vec<PlannedMove>,
@@ -69,7 +72,9 @@ pub fn make_plan(
     }
     let mut plan = Plan::default();
     let mut eligible = Vec::new();
-    for item in workspace::scan(store, ws, readiness)? {
+    let scanned = workspace::scan(store, ws, readiness)?;
+    questions::close_settled(store, ws, &scanned)?;
+    for item in scanned {
         match item.state {
             State::Eligible => eligible.push(item),
             State::Waiting => plan.waiting.push(item),
@@ -99,6 +104,7 @@ pub fn make_plan(
                 dst,
             });
         } else {
+            store.open_question(ws.id, item.file, &item.name, now_secs())?;
             plan.held.push(HeldItem { item, judgement });
         }
     }
@@ -107,7 +113,7 @@ pub fn make_plan(
 
 /// Picks `Library/Destination/name`, adding " (2)", " (3)", … before the
 /// extension when the name is already taken on disk or in this Plan.
-fn free_target(
+pub(crate) fn free_target(
     root: &Path,
     library: &str,
     dest: &str,
