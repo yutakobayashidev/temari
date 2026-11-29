@@ -225,7 +225,8 @@ pub fn recover(store: &Store, ws: &WorkspaceRecord) -> Result<usize> {
     recover_locked(store, ws)
 }
 
-fn recover_locked(store: &Store, ws: &WorkspaceRecord) -> Result<usize> {
+/// [`recover`] for a caller that already holds the Run lock.
+pub(crate) fn recover_locked(store: &Store, ws: &WorkspaceRecord) -> Result<usize> {
     let pending = store.intended_moves(ws.id)?;
     for m in &pending {
         let at = |rel: &str| {
@@ -270,6 +271,7 @@ pub struct UndoReport {
 /// created if they are left empty. Moves a Stopped Run still had planned are
 /// dropped, so the Run can no longer be continued.
 pub fn undo_run(store: &Store, ws: &WorkspaceRecord, run: i64) -> Result<UndoReport> {
+    refuse_before_reconnect(store, ws, run)?;
     let _lock = store.lock(ws)?;
     recover_locked(store, ws)?;
     let moves = store.moves_of_run(run)?;
@@ -324,6 +326,7 @@ pub fn undo_move(store: &Store, ws: &WorkspaceRecord, id: i64) -> Result<UndoRep
     if m.state != MoveState::Done {
         bail!("move {id} is not in effect");
     }
+    refuse_before_reconnect(store, ws, m.run_id)?;
     let mut report = UndoReport::default();
     undo_one(store, ws, &m, &mut report)?;
     if report.returned == 1 {
@@ -335,6 +338,21 @@ pub fn undo_move(store: &Store, ws: &WorkspaceRecord, id: i64) -> Result<UndoRep
         }
     }
     Ok(report)
+}
+
+/// Moves recorded before the Workspace was reconnected name Items by the old
+/// folder's identities, so they cannot be undone (ADR 0008).
+fn refuse_before_reconnect(store: &Store, ws: &WorkspaceRecord, run: i64) -> Result<()> {
+    if store
+        .reconnected_after_run(ws.id)?
+        .is_some_and(|last| run <= last)
+    {
+        bail!(
+            "Run {run} happened before the Workspace was reconnected, so its moves cannot be \
+             undone; move its Items back by hand if needed"
+        );
+    }
+    Ok(())
 }
 
 /// Moves one Item back if it is still where Temari put it and its original

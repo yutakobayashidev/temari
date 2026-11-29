@@ -240,8 +240,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_open_question_per_item
 CREATE TABLE IF NOT EXISTS destination_folders (
   workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
   name TEXT NOT NULL,
-  dev INTEGER NOT NULL,
-  ino INTEGER NOT NULL,
+  dev INTEGER,
+  ino INTEGER,
   PRIMARY KEY (workspace_id, name)
 );
 CREATE TABLE IF NOT EXISTS drift_questions (
@@ -257,7 +257,26 @@ CREATE TABLE IF NOT EXISTS drift_questions (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_question_per_destination
   ON drift_questions(workspace_id, destination) WHERE state = 'open';
+CREATE TABLE IF NOT EXISTS reconnections (
+  id INTEGER PRIMARY KEY,
+  workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
+  at INTEGER NOT NULL,
+  from_path TEXT NOT NULL,
+  to_path TEXT NOT NULL,
+  last_run_id INTEGER NOT NULL
+);
 ";
+
+/// Records rebuilt for a Workspace's new identity when it is reconnected
+/// (ADR 0008).
+pub struct RebuiltRecords<'a> {
+    /// The handover baseline: folders now directly under the Workspace.
+    pub folders: &'a [FileId],
+    /// Exclusions carried over by name.
+    pub exclusions: &'a [FileId],
+    /// Each remembered Destination folder, found by name in the new Library.
+    pub destination_folders: &'a [(String, Option<FileId>)],
+}
 
 impl Store {
     pub fn open_default() -> Result<Self> {
@@ -322,12 +341,151 @@ impl Store {
             .optional()?)
     }
 
+    /// The Workspace last recorded at `path`.
+    pub fn workspace_by_path(&self, path: &Path) -> Result<Option<WorkspaceRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, path, dev, ino, library, handed_over_at FROM workspaces WHERE path = ?1",
+                params![path.to_string_lossy()],
+                ws_row,
+            )
+            .optional()?)
+    }
+
     /// Records the Workspace's current path after it was moved or renamed.
     pub fn update_workspace_path(&self, ws: i64, path: &Path) -> Result<()> {
         self.conn.execute(
             "UPDATE workspaces SET path = ?1 WHERE id = ?2",
             params![path.to_string_lossy(), ws],
         )?;
+        Ok(())
+    }
+
+    /// Every Exclusion of a Workspace.
+    pub fn exclusions(&self, ws: i64) -> Result<Vec<FileId>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT dev, ino FROM exclusions WHERE workspace_id = ?1")?;
+        let rows = st
+            .query_map(params![ws], file_id_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// The highest Run id recorded before the Workspace was last reconnected,
+    /// or `None` if it never was. Runs up to it refer to the old identity.
+    pub fn reconnected_after_run(&self, ws: i64) -> Result<Option<i64>> {
+        Ok(self.conn.query_row(
+            "SELECT MAX(last_run_id) FROM reconnections WHERE workspace_id = ?1",
+            params![ws],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Rebinds a Workspace's records to a folder whose identity changed, in one
+    /// transaction (ADR 0008). Records of the old identity that could match
+    /// unrelated Items are replaced: the handover baseline, the Exclusions,
+    /// and the remembered Destination folders by `rebuilt`, and the sightings
+    /// by nothing. A Destination folder given as `None` keeps a lost identity.
+    /// Open Questions, including those about Structure Drift, are closed, moves
+    /// still `planned` are skipped so no Stopped Run can be continued, and
+    /// moves still `intended` are settled as `done` so their fingerprints keep
+    /// protecting Items that may have been moved.
+    pub fn reconnect(
+        &mut self,
+        ws: &WorkspaceRecord,
+        path: &Path,
+        id: FileId,
+        rebuilt: &RebuiltRecords<'_>,
+        now: i64,
+    ) -> Result<()> {
+        let RebuiltRecords {
+            folders,
+            exclusions,
+            destination_folders,
+        } = *rebuilt;
+        let tx = self.conn.transaction()?;
+        let last_run: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM runs WHERE workspace_id = ?1",
+            params![ws.id],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "UPDATE moves SET state = 'done', reason = 'not confirmed; the Workspace was reconnected'
+             WHERE state = 'intended' AND run_id IN (SELECT id FROM runs WHERE workspace_id = ?1)",
+            params![ws.id],
+        )?;
+        tx.execute(
+            "UPDATE moves SET state = 'skipped', reason = 'the Workspace was reconnected before this move'
+             WHERE state = 'planned' AND run_id IN (SELECT id FROM runs WHERE workspace_id = ?1)",
+            params![ws.id],
+        )?;
+        tx.execute(
+            "UPDATE runs SET state = 'stopped', finished_at = ?2 WHERE workspace_id = ?1 AND state = 'running'",
+            params![ws.id, now],
+        )?;
+        tx.execute(
+            "UPDATE questions SET state = 'closed', settled_at = ?2, reason = 'the Workspace was reconnected'
+             WHERE workspace_id = ?1 AND state = 'open'",
+            params![ws.id, now],
+        )?;
+        tx.execute(
+            "DELETE FROM baseline WHERE workspace_id = ?1",
+            params![ws.id],
+        )?;
+        tx.execute(
+            "DELETE FROM sightings WHERE workspace_id = ?1",
+            params![ws.id],
+        )?;
+        tx.execute(
+            "DELETE FROM exclusions WHERE workspace_id = ?1",
+            params![ws.id],
+        )?;
+        tx.execute(
+            "UPDATE drift_questions SET state = 'closed', settled_at = ?2, reason = 'the Workspace was reconnected'
+             WHERE workspace_id = ?1 AND state = 'open'",
+            params![ws.id, now],
+        )?;
+        for (name, id) in destination_folders {
+            tx.execute(
+                "UPDATE destination_folders SET dev = ?3, ino = ?4 WHERE workspace_id = ?1 AND name = ?2",
+                params![
+                    ws.id,
+                    name,
+                    id.map(|i| i.dev as i64),
+                    id.map(|i| i.ino as i64)
+                ],
+            )?;
+        }
+        for f in folders {
+            tx.execute(
+                "INSERT OR IGNORE INTO baseline (workspace_id, dev, ino, kind) VALUES (?1, ?2, ?3, 'folder')",
+                params![ws.id, f.dev as i64, f.ino as i64],
+            )?;
+        }
+        for f in exclusions {
+            tx.execute(
+                "INSERT OR IGNORE INTO exclusions (workspace_id, dev, ino) VALUES (?1, ?2, ?3)",
+                params![ws.id, f.dev as i64, f.ino as i64],
+            )?;
+        }
+        tx.execute(
+            "UPDATE workspaces SET path = ?2, dev = ?3, ino = ?4 WHERE id = ?1",
+            params![ws.id, path.to_string_lossy(), id.dev as i64, id.ino as i64],
+        )?;
+        tx.execute(
+            "INSERT INTO reconnections (workspace_id, at, from_path, to_path, last_run_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                ws.id,
+                now,
+                ws.path.to_string_lossy(),
+                path.to_string_lossy(),
+                last_run
+            ],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -532,31 +690,36 @@ impl Store {
         Ok(())
     }
 
-    /// The identity of the folder Temari knows for a Destination, if any.
-    pub fn destination_folder(&self, ws: i64, name: &str) -> Result<Option<FileId>> {
+    /// The folder Temari remembers for a Destination: `None` if it remembers
+    /// none, `Some(None)` if its identity was lost when the Workspace was
+    /// reconnected without a folder under the Destination's name (ADR 0008).
+    pub fn destination_folder(&self, ws: i64, name: &str) -> Result<Option<Option<FileId>>> {
         Ok(self
             .conn
             .query_row(
                 "SELECT dev, ino FROM destination_folders WHERE workspace_id = ?1 AND name = ?2",
                 params![ws, name],
-                file_id_row,
+                maybe_file_id_row,
             )
             .optional()?)
     }
 
-    /// Every remembered Destination folder, by Destination name.
-    pub fn destination_folders(&self, ws: i64) -> Result<Vec<(String, FileId)>> {
+    /// Every remembered Destination folder, by Destination name. `None` is an
+    /// identity lost when the Workspace was reconnected.
+    pub fn destination_folders(&self, ws: i64) -> Result<Vec<(String, Option<FileId>)>> {
         let mut st = self.conn.prepare(
             "SELECT name, dev, ino FROM destination_folders WHERE workspace_id = ?1 ORDER BY name",
         )?;
         let rows = st
             .query_map(params![ws], |r| {
+                let dev: Option<i64> = r.get(1)?;
+                let ino: Option<i64> = r.get(2)?;
                 Ok((
                     r.get(0)?,
-                    FileId {
-                        dev: r.get::<_, i64>(1)? as u64,
-                        ino: r.get::<_, i64>(2)? as u64,
-                    },
+                    dev.zip(ino).map(|(dev, ino)| FileId {
+                        dev: dev as u64,
+                        ino: ino as u64,
+                    }),
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -919,6 +1082,15 @@ fn structure_in(conn: &Connection, ws: i64) -> Result<Structure> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(Structure { destinations })
+}
+
+fn maybe_file_id_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<FileId>> {
+    let dev: Option<i64> = r.get(0)?;
+    let ino: Option<i64> = r.get(1)?;
+    Ok(dev.zip(ino).map(|(dev, ino)| FileId {
+        dev: dev as u64,
+        ino: ino as u64,
+    }))
 }
 
 fn file_id_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileId> {

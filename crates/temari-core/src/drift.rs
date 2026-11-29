@@ -67,9 +67,17 @@ pub fn detect(store: &Store, ws: &WorkspaceRecord) -> Result<Vec<Drift>> {
     let mut top_entries = None;
     let mut drifts = Vec::new();
     for (name, id) in store.destination_folders(ws.id)? {
-        if structure.get(&name).is_none() || folder_id(&library.join(&name)) == Some(id) {
+        if structure.get(&name).is_none() || id.is_some() && folder_id(&library.join(&name)) == id {
             continue;
         }
+        // An identity lost at reconnection cannot be searched for (ADR 0008).
+        let Some(id) = id else {
+            drifts.push(Drift {
+                destination: name,
+                kind: DriftKind::Missing,
+            });
+            continue;
+        };
         let in_library = lib_entries.get_or_insert_with(|| folders(&library));
         let kind = if let Some(to) = find(in_library, id) {
             DriftKind::Renamed { to }
@@ -139,7 +147,7 @@ pub(crate) fn blocked(
 ) -> Result<Option<String>> {
     let at = folder_id(&ws.path.join(&ws.library).join(destination));
     match store.destination_folder(ws.id, destination)? {
-        Some(id) if at == Some(id) => Ok(None),
+        Some(Some(id)) if at == Some(id) => Ok(None),
         Some(_) => Ok(Some(
             "the Destination's folder was renamed, moved, or removed outside Temari".into(),
         )),

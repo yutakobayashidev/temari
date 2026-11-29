@@ -30,6 +30,18 @@ struct Cli {
 enum Cmd {
     /// Hand a folder over to Temari.
     Init { path: PathBuf },
+    /// Attach a Workspace's records to its copy, or to where it was moved on
+    /// another disk.
+    Reconnect {
+        /// The folder the Workspace is in now.
+        path: PathBuf,
+        /// The path the Workspace had before it was copied or moved.
+        #[arg(long)]
+        from: PathBuf,
+        /// Reconnect without asking.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Propose a Structure from the built-in catalog, as TOML to edit.
     Propose {
         /// Catalog entries need at least this many clearly fitting Items.
@@ -115,6 +127,34 @@ fn real_main() -> Result<()> {
                 "Next: `temari -w {} propose > structure.toml`, edit it, then `structure accept`.",
                 shell(&ws.path)
             );
+        }
+        Cmd::Reconnect { path, from, yes } => {
+            let r = workspace::prepare_reconnect(&store, &path, &from)?;
+            println!("Workspace recorded at {}", r.ws.path.display());
+            println!(
+                "  {} Runs, {} moves in effect, {} Exclusions",
+                r.runs, r.moves_in_effect, r.exclusions
+            );
+            println!("Reconnecting it to {} will:", r.path.display());
+            println!("  - keep the Structure and the history of Runs");
+            println!("  - leave every folder now directly in it alone, as Pre-existing Folders");
+            println!("  - make every loose file wait again, as if it had just appeared");
+            println!("  - make Runs so far impossible to undo or continue");
+            if r.exclusions > 0 {
+                println!(
+                    "  - carry over {} of {} Exclusions (matched by name in the old folder)",
+                    r.exclusions_carried, r.exclusions
+                );
+            }
+            if r.old_folder_remains {
+                println!("  - stop treating {} as a Workspace", r.ws.path.display());
+            }
+            if !yes && ask("Reconnect? [y/N] ")? != "y" {
+                println!("Nothing changed.");
+                return Ok(());
+            }
+            let ws = workspace::reconnect(&mut store, r)?;
+            println!("Reconnected {}.", ws.path.display());
         }
         Cmd::Propose { min_items } => {
             let ws = workspace::open(&store, &cli.workspace)?;
@@ -261,6 +301,7 @@ fn real_main() -> Result<()> {
                 count(State::MovedBack),
                 count(State::Excluded)
             );
+            let reconnected_after = store.reconnected_after_run(ws.id)?.unwrap_or(0);
             for r in store.runs(ws.id)? {
                 let moves = store.moves_of_run(r.id)?;
                 let count = |st| moves.iter().filter(|m| m.state == st).count();
@@ -273,8 +314,13 @@ fn real_main() -> Result<()> {
                         r.id
                     );
                 } else {
+                    let note = if r.id <= reconnected_after {
+                        "; before reconnecting, cannot be undone"
+                    } else {
+                        ""
+                    };
                     println!(
-                        "Run {}: {} ({} moves in effect)",
+                        "Run {}: {} ({} moves in effect{note})",
                         r.id,
                         r.state,
                         count(MoveState::Done)

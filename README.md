@@ -23,6 +23,7 @@ temari -w ~/Downloads status
 temari -w ~/Downloads exclude taxes.pdf      # never organize this Item, even after a rename
 temari -w ~/Downloads include taxes.pdf      # remove that Exclusion
 temari -w ~/Downloads structure add --name メモ --description "テキストのメモ"
+temari reconnect /mnt/backup/Downloads --from ~/Downloads  # after copying or moving to another disk
 ```
 
 Held Items stay in place and are classified again on every Run, so a Destination added with `structure add` is offered to them on the next Run. Destinations can be added; they are renamed or removed only by answering a Structure Drift Question.
@@ -34,6 +35,8 @@ Temari remembers the identity of each Destination folder it makes (ADR 0004). Be
 Folders that were already in the Workspace at handover are never touched. New files wait until they have been seen for a day and unchanged for ten minutes; `run --now` skips the wait. Organized Items go to `Temari Library/` inside the Workspace. Records live in `$XDG_STATE_HOME/temari` on Linux and `~/Library/Application Support/temari` on macOS, or in `$TEMARI_STATE_DIR`.
 
 Pressing Ctrl-C during the moves stops before the next move and leaves a Stopped Run. `run --continue` performs its remaining moves; an Item that changed, was excluded, or was bound for a drifted Destination in the meantime becomes a Skipped Move.
+
+Temari recognizes a Workspace by its file system identity, so it follows a Workspace renamed or moved on the same disk. A copy, or a move to another disk, needs `reconnect`. It keeps the Structure and the history of Runs, treats every folder then in the Workspace as a Pre-existing Folder, finds each Destination folder by its name in the Library, makes loose files wait again, and makes earlier Runs impossible to undo or continue ([ADR 0008](docs/adr/0008-reconnect-a-workspace-by-rebuilding-records-that-depend-on-its-old-identity.md)).
 
 Not built yet: renaming or removing Destinations directly, Automatic Organization, and Content Reading.
 

@@ -17,3 +17,7 @@ A command lists open Questions one at a time and offers the answers that fit eac
 ## Learning about new Questions
 
 After an automatic Run that opens new Questions, Temari sends one desktop notification with the number of new Questions. The status command and the end of every manual Run also show how many Questions are open, and list Destinations in Structure Drift.
+
+## Reconnecting a Workspace
+
+When a Workspace was copied or moved to another disk, the reconnect command names the folder it is in now and the path it had before. Before anything changes, Temari shows the old path, the number of Runs, the number of moves in effect, how many Exclusions carry over, and what the reconnection gives up, and asks the user to confirm ([ADR 0008](adr/0008-reconnect-a-workspace-by-rebuilding-records-that-depend-on-its-old-identity.md)).
