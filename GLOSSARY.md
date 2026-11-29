@@ -26,6 +26,10 @@ _Avoid_: Category, theme, folder
 The set of Destinations, with their descriptions, that the user has accepted for a Workspace.
 _Avoid_: Folder tree, layout
 
+**Structure Proposal**:
+A draft set of Destinations with descriptions, made from representative Items, that the user edits and then accepts as the Structure.
+_Avoid_: Suggested folders, theme draft
+
 **Pre-existing Folder**:
 A folder that was already in the Workspace when the user handed it over, which Temari leaves where it is and never organizes.
 _Avoid_: Manual Library, existing folder, legacy item
