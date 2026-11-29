@@ -21,6 +21,7 @@ temari -w ~/Downloads status
 temari -w ~/Downloads exclude taxes.pdf      # never organize this Item, even after a rename
 temari -w ~/Downloads include taxes.pdf      # remove that Exclusion
 temari -w ~/Downloads structure add --name メモ --description "テキストのメモ"
+temari reconnect /mnt/backup/Downloads --from ~/Downloads  # after copying or moving to another disk
 ```
 
 Held Items stay in place and are classified again on every Run, so a Destination added with `structure add` is offered to them on the next Run. Destinations can be added but not yet renamed or removed.
@@ -28,6 +29,8 @@ Held Items stay in place and are classified again on every Run, so a Destination
 Each Held Item gets one open Question. `questions` asks them one at a time: move the Item to a Destination, exclude it, add a Destination for it and move it there, or leave it for later. Each answer is kept as soon as it is given, and a move made from an answer is its own Run, so `undo` returns it; the Item is then held again and gets a new Question. A Question closes without an answer when its Item is moved, excluded, or leaves the Workspace. `status` and the end of every `run` show how many Questions are open.
 
 Folders that were already in the Workspace at handover are never touched. New files wait until they have been seen for a day and unchanged for ten minutes; `run --now` skips the wait. Organized Items go to `Temari Library/` inside the Workspace. Records live in `$XDG_STATE_HOME/temari` on Linux and `~/Library/Application Support/temari` on macOS, or in `$TEMARI_STATE_DIR`.
+
+Temari recognizes a Workspace by its file system identity, so it follows a Workspace renamed or moved on the same disk. A copy, or a move to another disk, needs `reconnect`. It keeps the Structure and the history of Runs, treats every folder then in the Workspace as a Pre-existing Folder, makes loose files wait again, and makes earlier Runs impossible to undo ([ADR 0008](docs/adr/0008-reconnect-a-workspace-by-rebuilding-records-that-depend-on-its-old-identity.md)).
 
 Not built yet: renaming or removing Destinations, Automatic Organization, Content Reading, and continuing a Stopped Run.
 

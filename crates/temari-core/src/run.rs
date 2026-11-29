@@ -150,7 +150,8 @@ pub fn recover(store: &Store, ws: &WorkspaceRecord) -> Result<usize> {
     recover_locked(store, ws)
 }
 
-fn recover_locked(store: &Store, ws: &WorkspaceRecord) -> Result<usize> {
+/// [`recover`] for a caller that already holds the Run lock.
+pub(crate) fn recover_locked(store: &Store, ws: &WorkspaceRecord) -> Result<usize> {
     let pending = store.intended_moves(ws.id)?;
     for m in &pending {
         let at = |rel: &str| {
@@ -189,6 +190,15 @@ pub struct UndoReport {
 /// Returns every move of a Run, newest first, and removes Destinations the Run
 /// created if they are left empty.
 pub fn undo_run(store: &Store, ws: &WorkspaceRecord, run: i64) -> Result<UndoReport> {
+    if store
+        .reconnected_after_run(ws.id)?
+        .is_some_and(|last| run <= last)
+    {
+        bail!(
+            "Run {run} happened before the Workspace was reconnected, so it cannot be undone; \
+             move its Items back by hand if needed"
+        );
+    }
     let _lock = store.lock(ws)?;
     recover_locked(store, ws)?;
     let moves = store.moves_of_run(run)?;

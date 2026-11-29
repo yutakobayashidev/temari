@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::classify::ItemFacts;
 use crate::identity::{FileId, Stamp, fingerprint};
-use crate::store::{Store, WorkspaceRecord};
+use crate::store::{MoveState, Store, WorkspaceRecord};
 use crate::time::{self, now_secs};
 
 /// Name of the Library folder created inside each Workspace.
@@ -106,7 +106,9 @@ pub fn open(store: &Store, path: &Path) -> Result<WorkspaceRecord> {
     let id = FileId::of(&fs::metadata(&path)?);
     let mut ws = store.workspace_by_id(id)?.with_context(|| {
         format!(
-            "{} is not a Workspace; run `temari init` first",
+            "{} is not a Workspace; run `temari init` to hand it over, or, if it was \
+             copied or moved from another disk, `temari reconnect {} --from <old path>`",
+            path.display(),
             path.display()
         )
     })?;
@@ -115,6 +117,122 @@ pub fn open(store: &Store, path: &Path) -> Result<WorkspaceRecord> {
         ws.path = path;
     }
     Ok(ws)
+}
+
+/// A reconnection checked and ready to confirm: an existing Workspace's
+/// records and the folder they will be attached to (ADR 0008).
+#[derive(Debug)]
+pub struct Reconnection {
+    /// The Workspace as it is recorded now, at its old path.
+    pub ws: WorkspaceRecord,
+    /// The folder to attach the records to.
+    pub path: PathBuf,
+    pub runs: usize,
+    /// Moves recorded as done and not undone.
+    pub moves_in_effect: usize,
+    pub exclusions: usize,
+    /// Exclusions found by name in the new folder; the rest are dropped.
+    pub exclusions_carried: usize,
+    /// The old folder still exists with its recorded identity, as after a copy.
+    pub old_folder_remains: bool,
+    id: FileId,
+    carried: Vec<FileId>,
+}
+
+/// Finds the Workspace last recorded at `from` and checks that `path` can take
+/// over its records. Nothing changes until [`reconnect`] is called.
+pub fn prepare_reconnect(store: &Store, path: &Path, from: &Path) -> Result<Reconnection> {
+    let path = path
+        .canonicalize()
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    let meta = fs::metadata(&path)?;
+    if !meta.is_dir() {
+        bail!("{} is not a folder", path.display());
+    }
+    let id = FileId::of(&meta);
+    if let Some(other) = store.workspace_by_id(id)? {
+        bail!(
+            "{} is already a Workspace (recorded at {})",
+            path.display(),
+            other.path.display()
+        );
+    }
+    let from = from
+        .canonicalize()
+        .or_else(|_| std::path::absolute(from))
+        .with_context(|| format!("cannot resolve {}", from.display()))?;
+    let ws = store.workspace_by_path(&from)?.with_context(|| {
+        format!(
+            "no Workspace was recorded at {}; give the path the Workspace had before it was copied or moved",
+            from.display()
+        )
+    })?;
+    let old_folder_remains = fs::metadata(&ws.path)
+        .map(|m| FileId::of(&m) == ws.id_on_disk)
+        .unwrap_or(false);
+    let carried = if old_folder_remains {
+        carry_exclusions(store, &ws, &path)?
+    } else {
+        Vec::new()
+    };
+    let runs = store.runs(ws.id)?;
+    let mut moves_in_effect = 0;
+    for r in &runs {
+        moves_in_effect += store
+            .moves_of_run(r.id)?
+            .iter()
+            .filter(|m| m.state == MoveState::Done)
+            .count();
+    }
+    Ok(Reconnection {
+        runs: runs.len(),
+        moves_in_effect,
+        exclusions: store.exclusions(ws.id)?.len(),
+        exclusions_carried: carried.len(),
+        old_folder_remains,
+        ws,
+        path,
+        id,
+        carried,
+    })
+}
+
+/// Attaches the Workspace's records to the new folder (ADR 0008). Structure,
+/// Runs, and moves are kept. Records of the old identity that could match
+/// unrelated Items are rebuilt: every folder now directly under the Workspace
+/// becomes a Pre-existing Folder, every loose file waits again as if it had
+/// just appeared, and Runs from before cannot be undone.
+pub fn reconnect(store: &mut Store, r: Reconnection) -> Result<WorkspaceRecord> {
+    let _lock = store.lock(&r.ws)?;
+    if r.old_folder_remains {
+        // Settle interrupted moves against the folder they happened in.
+        crate::run::recover_locked(store, &r.ws)?;
+    }
+    let mut folders = Vec::new();
+    for (name, meta) in top_level(&r.path)? {
+        if meta.is_dir() && name != r.ws.library {
+            folders.push(FileId::of(&meta));
+        }
+    }
+    store.reconnect(&r.ws, &r.path, r.id, &folders, &r.carried, now_secs())?;
+    open(store, &r.path)
+}
+
+/// Translates Exclusions by name: an Item excluded in the old folder is
+/// excluded in the new one if an entry of the same name is there.
+fn carry_exclusions(store: &Store, ws: &WorkspaceRecord, path: &PathBuf) -> Result<Vec<FileId>> {
+    let excluded = store.exclusions(ws.id)?;
+    let new_entries = top_level(path)?;
+    let mut carried = Vec::new();
+    for (name, meta) in top_level(&ws.path)? {
+        if !excluded.contains(&FileId::of(&meta)) {
+            continue;
+        }
+        if let Some((_, m)) = new_entries.iter().find(|(n, _)| *n == name) {
+            carried.push(FileId::of(m));
+        }
+    }
+    Ok(carried)
 }
 
 /// Lists Items directly under the Workspace. Pre-existing Folders, the
@@ -191,13 +309,20 @@ fn item_named(store: &Store, ws: &WorkspaceRecord, name: &str) -> Result<FileId>
 }
 
 /// An Item at a place Temari once moved something from is moved back if it is
-/// the same object, or an exact copy of what was moved (ADR 0003, ADR 0004).
+/// the same object, or an exact copy of what was moved (ADR 0003, ADR 0004,
+/// ADR 0008).
 fn is_moved_back(store: &Store, ws: &WorkspaceRecord, name: &str, file: FileId) -> Result<bool> {
     let moves = store.done_moves_from(ws.id, name)?;
     if moves.is_empty() {
         return Ok(false);
     }
-    if moves.iter().any(|m| m.file == file) {
+    // Identities recorded before a reconnection belong to the old folder and
+    // may now name unrelated Items; only their fingerprints still count.
+    let reconnected_after = store.reconnected_after_run(ws.id)?.unwrap_or(0);
+    if moves
+        .iter()
+        .any(|m| m.run_id > reconnected_after && m.file == file)
+    {
         return Ok(true);
     }
     let fp = fingerprint(&ws.path.join(name))?;

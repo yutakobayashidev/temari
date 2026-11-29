@@ -14,7 +14,7 @@ Temari keeps all records for a Workspace, including Runs, moves, Questions, and 
 
 ## Consequences
 
-The Workspace contains nothing but the user's Items and the Library. Moves recorded years ago still protect Moved-Back Items and can still be undone while their Items remain where Temari put them. The database grows by a few hundred bytes per move. Reading records requires SQLite tooling rather than a text editor. Because the records live outside the Workspace, Temari must recognize the Workspace by its file system identity, as in ADR 0004, and ask the user to reconnect it if it can no longer be found.
+The Workspace contains nothing but the user's Items and the Library. Moves recorded years ago still protect Moved-Back Items and can still be undone while their Items remain where Temari put them. The database grows by a few hundred bytes per move. Reading records requires SQLite tooling rather than a text editor. Because the records live outside the Workspace, Temari must recognize the Workspace by its file system identity, as in ADR 0004, and ask the user to reconnect it if it can no longer be found (ADR 0008).
 
 ## Considered Options
 
