@@ -135,6 +135,17 @@ pub struct DriftQuestionRecord {
     pub opened_at: i64,
 }
 
+/// The recorded permission for Automatic Organization of a Workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutomaticRecord {
+    pub granted: bool,
+    /// Why the permission was withdrawn, if it was.
+    pub reason: Option<String>,
+    /// The permission may be granted again only after a manual Run with a
+    /// higher id has finished.
+    pub manual_run_after: Option<i64>,
+}
+
 /// The answer a user gave to a Question about Structure Drift.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriftAnswer {
@@ -257,6 +268,13 @@ CREATE TABLE IF NOT EXISTS drift_questions (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_question_per_destination
   ON drift_questions(workspace_id, destination) WHERE state = 'open';
+CREATE TABLE IF NOT EXISTS automatic_organization (
+  workspace_id INTEGER PRIMARY KEY REFERENCES workspaces(id),
+  granted INTEGER NOT NULL CHECK (granted IN (0, 1)),
+  reason TEXT,
+  manual_run_after INTEGER,
+  changed_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS reconnections (
   id INTEGER PRIMARY KEY,
   workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
@@ -299,6 +317,15 @@ impl Store {
     /// Takes the Run lock for a Workspace. The lock is released when the
     /// returned guard is dropped or the process exits.
     pub fn lock(&self, ws: &WorkspaceRecord) -> Result<RunLock> {
+        match self.try_lock(ws)? {
+            Some(lock) => Ok(lock),
+            None => bail!("another Run is active for {}", ws.path.display()),
+        }
+    }
+
+    /// Takes the Run lock for a Workspace, or returns `None` if another Run
+    /// holds it.
+    pub fn try_lock(&self, ws: &WorkspaceRecord) -> Result<Option<RunLock>> {
         let path = self.dir.join(format!("workspace-{}.lock", ws.id));
         let file = OpenOptions::new()
             .create(true)
@@ -306,10 +333,8 @@ impl Store {
             .write(true)
             .open(&path)?;
         match file.try_lock() {
-            Ok(()) => Ok(RunLock { _file: file }),
-            Err(TryLockError::WouldBlock) => {
-                bail!("another Run is active for {}", ws.path.display())
-            }
+            Ok(()) => Ok(Some(RunLock { _file: file })),
+            Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(e)) => Err(e.into()),
         }
     }
@@ -339,6 +364,17 @@ impl Store {
                 ws_row,
             )
             .optional()?)
+    }
+
+    /// Every Workspace, in the order they were handed over.
+    pub fn workspaces(&self) -> Result<Vec<WorkspaceRecord>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, path, dev, ino, library, handed_over_at FROM workspaces ORDER BY id",
+        )?;
+        let rows = st
+            .query_map([], ws_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// The Workspace last recorded at `path`.
@@ -565,6 +601,20 @@ impl Store {
     pub fn set_structure(&mut self, ws: i64, s: &Structure) -> Result<()> {
         s.validate()?;
         let tx = self.conn.transaction()?;
+        let dropped: Vec<String> = structure_in(&tx, ws)?
+            .destinations
+            .into_iter()
+            .filter(|d| s.get(&d.name).is_none())
+            .map(|d| d.name)
+            .collect();
+        if !dropped.is_empty() {
+            withdraw_automatic_in(
+                &tx,
+                ws,
+                &format!("the Structure no longer has {}", dropped.join(", ")),
+                true,
+            )?;
+        }
         tx.execute(
             "DELETE FROM destinations WHERE workspace_id = ?1",
             params![ws],
@@ -623,6 +673,12 @@ impl Store {
             "UPDATE destinations SET name = ?3 WHERE workspace_id = ?1 AND name = ?2",
             params![ws, old, new],
         )?;
+        withdraw_automatic_in(
+            &tx,
+            ws,
+            &format!("Destination {old:?} was renamed to {new:?}"),
+            true,
+        )?;
         tx.execute(
             "UPDATE destination_folders SET name = ?3 WHERE workspace_id = ?1 AND name = ?2",
             params![ws, old, new],
@@ -663,6 +719,7 @@ impl Store {
         if n == 0 {
             bail!("there is no Destination named {name:?}");
         }
+        withdraw_automatic_in(&tx, ws, &format!("Destination {name:?} was removed"), true)?;
         tx.execute(
             "DELETE FROM destination_folders WHERE workspace_id = ?1 AND name = ?2",
             params![ws, name],
@@ -883,6 +940,56 @@ impl Store {
         Ok(())
     }
 
+    // ----- Automatic Organization -----
+
+    /// The recorded permission, or `None` if it was never granted or withdrawn.
+    pub fn automatic(&self, ws: i64) -> Result<Option<AutomaticRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT granted, reason, manual_run_after FROM automatic_organization
+                 WHERE workspace_id = ?1",
+                params![ws],
+                |r| {
+                    Ok(AutomaticRecord {
+                        granted: r.get(0)?,
+                        reason: r.get(1)?,
+                        manual_run_after: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Grants the permission. A pending need for a manual Run is kept.
+    pub fn grant_automatic(&self, ws: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO automatic_organization (workspace_id, granted, changed_at)
+             VALUES (?1, 1, unixepoch())
+             ON CONFLICT (workspace_id) DO UPDATE
+               SET granted = 1, reason = NULL, changed_at = unixepoch()",
+            params![ws],
+        )?;
+        Ok(())
+    }
+
+    /// Withdraws the permission, giving the reason. With `needs_manual_run`,
+    /// it cannot be granted again until a manual Run started after now has
+    /// finished (ADR 0002).
+    pub fn withdraw_automatic(&self, ws: i64, reason: &str, needs_manual_run: bool) -> Result<()> {
+        withdraw_automatic_in(&self.conn, ws, reason, needs_manual_run)
+    }
+
+    /// The id of the latest finished manual Run.
+    pub fn last_finished_manual_run(&self, ws: i64) -> Result<Option<i64>> {
+        Ok(self.conn.query_row(
+            "SELECT MAX(id) FROM runs
+             WHERE workspace_id = ?1 AND kind = 'manual' AND state = 'finished'",
+            params![ws],
+            |r| r.get(0),
+        )?)
+    }
+
     // ----- Runs and moves -----
 
     pub fn begin_run(&self, ws: i64, kind: &str, now: i64) -> Result<i64> {
@@ -1067,6 +1174,25 @@ impl Store {
             })
             .collect()
     }
+}
+
+fn withdraw_automatic_in(
+    conn: &Connection,
+    ws: i64,
+    reason: &str,
+    needs_manual_run: bool,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO automatic_organization (workspace_id, granted, reason, manual_run_after, changed_at)
+         VALUES (?1, 0, ?2,
+                 CASE WHEN ?3 THEN (SELECT COALESCE(MAX(id), 0) FROM runs WHERE workspace_id = ?1) END,
+                 unixepoch())
+         ON CONFLICT (workspace_id) DO UPDATE
+           SET granted = 0, reason = excluded.reason, changed_at = excluded.changed_at,
+               manual_run_after = COALESCE(excluded.manual_run_after, manual_run_after)",
+        params![ws, reason, needs_manual_run],
+    )?;
+    Ok(())
 }
 
 fn structure_in(conn: &Connection, ws: i64) -> Result<Structure> {

@@ -22,8 +22,12 @@ _Avoid_: AI Library, organized folder
 A place in the Library that the user has accepted as a home for a described kind of Item.
 _Avoid_: Category, theme, folder
 
+**Subdivision**:
+A place inside a Destination, one level deep, that the user has accepted for a described kind of Item or a project.
+_Avoid_: Subfolder, subcategory, nested Destination
+
 **Structure**:
-The set of Destinations, with their descriptions, that the user has accepted for a Workspace.
+The set of Destinations, with their descriptions and any Subdivisions, that the user has accepted for a Workspace.
 _Avoid_: Folder tree, layout
 
 **Structure Proposal**:
