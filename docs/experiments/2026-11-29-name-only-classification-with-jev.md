@@ -56,3 +56,14 @@ To test drafting without a generative model, Jev chose, for each of the same 203
 - Classifying against the 17 proposed entries, approximated by renormalizing the recorded probabilities over them, made 3 wrong-Destination moves and moved 10 unsettled files at thresholds of 0.9 and 0.8. The hand-written 10 coarse Destinations made no wrong-Destination moves at comparable thresholds.
 
 A catalog can replace generative drafting, but its entries should be coarse; ADR 0007 records this.
+
+## Follow-up: a coarse catalog
+
+The catalog was rewritten as 15 coarse entries (`catalog/ja.json`). Jev proposed the 12 entries that three or more files confidently fit, and the same files were then classified against that proposed Structure with new requests.
+
+| Thresholds (choice, scope) | Correct moves | Wrong-Destination moves | Unsettled files moved | Held |
+| --- | --- | --- | --- | --- |
+| 0.85, 0.60 | 92 | 2 | 12 | 97 |
+| 0.90, 0.80 | 82 | 1 | 7 | 113 |
+
+At 0.90 and 0.80, six of the seven unsettled files moved were generically named images sent to the photo entry, whose description includes images saved from the web. The seventh was a generically named PDF whose placement matched its actual use. Against the hand-written 10 Destinations, the coarse catalog moves somewhat fewer files correctly but needs no hand-written Structure, and it makes far fewer unsafe moves than the 42-entry catalog.
