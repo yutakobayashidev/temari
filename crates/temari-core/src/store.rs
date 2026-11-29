@@ -1,0 +1,488 @@
+//! Per-user SQLite records and the per-Workspace Run lock (ADR 0005).
+
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::identity::{FileId, Stamp};
+use crate::structure::{Destination, Structure};
+
+/// The state directory: `$TEMARI_STATE_DIR`, else `$XDG_STATE_HOME/temari` on
+/// Linux or `~/Library/Application Support/temari` on macOS.
+pub fn state_dir() -> Result<PathBuf> {
+    if let Some(p) = std::env::var_os("TEMARI_STATE_DIR") {
+        return Ok(PathBuf::from(p));
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .context("HOME is not set")?;
+    if cfg!(target_os = "macos") {
+        return Ok(home.join("Library/Application Support/temari"));
+    }
+    Ok(std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".local/state"))
+        .join("temari"))
+}
+
+pub struct Store {
+    conn: Connection,
+    dir: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct WorkspaceRecord {
+    pub id: i64,
+    pub path: PathBuf,
+    pub id_on_disk: FileId,
+    pub library: String,
+    pub handed_over_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveState {
+    Intended,
+    Done,
+    Skipped,
+    Undone,
+}
+
+impl MoveState {
+    fn as_str(self) -> &'static str {
+        match self {
+            MoveState::Intended => "intended",
+            MoveState::Done => "done",
+            MoveState::Skipped => "skipped",
+            MoveState::Undone => "undone",
+        }
+    }
+    fn parse(s: &str) -> Result<Self> {
+        Ok(match s {
+            "intended" => MoveState::Intended,
+            "done" => MoveState::Done,
+            "skipped" => MoveState::Skipped,
+            "undone" => MoveState::Undone,
+            other => bail!("unknown move state {other:?}"),
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MoveRecord {
+    pub id: i64,
+    pub run_id: i64,
+    pub file: FileId,
+    pub stamp: Stamp,
+    /// Paths relative to the Workspace.
+    pub src: String,
+    pub dst: String,
+    pub destination: String,
+    pub state: MoveState,
+    pub reason: Option<String>,
+    pub fingerprint: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RunRecord {
+    pub id: i64,
+    pub started_at: i64,
+    pub state: String,
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS workspaces (
+  id INTEGER PRIMARY KEY,
+  path TEXT NOT NULL,
+  dev INTEGER NOT NULL,
+  ino INTEGER NOT NULL,
+  library TEXT NOT NULL,
+  handed_over_at INTEGER NOT NULL,
+  UNIQUE (dev, ino)
+);
+CREATE TABLE IF NOT EXISTS baseline (
+  workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
+  dev INTEGER NOT NULL,
+  ino INTEGER NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('folder', 'file')),
+  PRIMARY KEY (workspace_id, dev, ino)
+);
+CREATE TABLE IF NOT EXISTS sightings (
+  workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
+  dev INTEGER NOT NULL,
+  ino INTEGER NOT NULL,
+  first_seen INTEGER NOT NULL,
+  PRIMARY KEY (workspace_id, dev, ino)
+);
+CREATE TABLE IF NOT EXISTS destinations (
+  workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
+  position INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL,
+  PRIMARY KEY (workspace_id, name)
+);
+CREATE TABLE IF NOT EXISTS runs (
+  id INTEGER PRIMARY KEY,
+  workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
+  kind TEXT NOT NULL,
+  started_at INTEGER NOT NULL,
+  finished_at INTEGER,
+  state TEXT NOT NULL CHECK (state IN ('running', 'finished', 'stopped'))
+);
+CREATE TABLE IF NOT EXISTS run_dirs (
+  run_id INTEGER NOT NULL REFERENCES runs(id),
+  path TEXT NOT NULL,
+  PRIMARY KEY (run_id, path)
+);
+CREATE TABLE IF NOT EXISTS moves (
+  id INTEGER PRIMARY KEY,
+  run_id INTEGER NOT NULL REFERENCES runs(id),
+  dev INTEGER NOT NULL,
+  ino INTEGER NOT NULL,
+  size INTEGER NOT NULL,
+  mtime_ns INTEGER NOT NULL,
+  src TEXT NOT NULL,
+  dst TEXT NOT NULL,
+  destination TEXT NOT NULL,
+  state TEXT NOT NULL,
+  reason TEXT,
+  fingerprint BLOB
+);
+CREATE INDEX IF NOT EXISTS moves_by_src ON moves(src);
+";
+
+impl Store {
+    pub fn open_default() -> Result<Self> {
+        Self::open(&state_dir()?)
+    }
+
+    pub fn open(dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        let conn = Connection::open(dir.join("temari.db"))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;",
+        )?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self {
+            conn,
+            dir: dir.to_path_buf(),
+        })
+    }
+
+    /// Takes the Run lock for a Workspace. The lock is released when the
+    /// returned guard is dropped or the process exits.
+    pub fn lock(&self, ws: &WorkspaceRecord) -> Result<RunLock> {
+        let path = self.dir.join(format!("workspace-{}.lock", ws.id));
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(RunLock { _file: file }),
+            Err(TryLockError::WouldBlock) => {
+                bail!("another Run is active for {}", ws.path.display())
+            }
+            Err(TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    // ----- Workspaces -----
+
+    pub fn add_workspace(
+        &mut self,
+        path: &Path,
+        id: FileId,
+        library: &str,
+        now: i64,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO workspaces (path, dev, ino, library, handed_over_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![path.to_string_lossy(), id.dev as i64, id.ino as i64, library, now],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn workspace_by_id(&self, id: FileId) -> Result<Option<WorkspaceRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, path, dev, ino, library, handed_over_at FROM workspaces WHERE dev = ?1 AND ino = ?2",
+                params![id.dev as i64, id.ino as i64],
+                ws_row,
+            )
+            .optional()?)
+    }
+
+    /// Records the Workspace's current path after it was moved or renamed.
+    pub fn update_workspace_path(&self, ws: i64, path: &Path) -> Result<()> {
+        self.conn.execute(
+            "UPDATE workspaces SET path = ?1 WHERE id = ?2",
+            params![path.to_string_lossy(), ws],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_baseline(&mut self, ws: i64, entries: &[(FileId, bool)]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for (id, is_dir) in entries {
+            tx.execute(
+                "INSERT OR IGNORE INTO baseline (workspace_id, dev, ino, kind) VALUES (?1, ?2, ?3, ?4)",
+                params![ws, id.dev as i64, id.ino as i64, if *is_dir { "folder" } else { "file" }],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// `Some(true)` for a Pre-existing Folder, `Some(false)` for a file that was
+    /// loose at handover, `None` if the Item appeared later.
+    pub fn baseline_kind(&self, ws: i64, id: FileId) -> Result<Option<bool>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT kind FROM baseline WHERE workspace_id = ?1 AND dev = ?2 AND ino = ?3",
+                params![ws, id.dev as i64, id.ino as i64],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|k| k == "folder"))
+    }
+
+    /// Returns when the Item was first seen, recording `now` if it is new.
+    pub fn first_seen(&self, ws: i64, id: FileId, now: i64) -> Result<i64> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO sightings (workspace_id, dev, ino, first_seen) VALUES (?1, ?2, ?3, ?4)",
+            params![ws, id.dev as i64, id.ino as i64, now],
+        )?;
+        Ok(self.conn.query_row(
+            "SELECT first_seen FROM sightings WHERE workspace_id = ?1 AND dev = ?2 AND ino = ?3",
+            params![ws, id.dev as i64, id.ino as i64],
+            |r| r.get(0),
+        )?)
+    }
+
+    // ----- Structure -----
+
+    pub fn set_structure(&mut self, ws: i64, s: &Structure) -> Result<()> {
+        s.validate()?;
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM destinations WHERE workspace_id = ?1",
+            params![ws],
+        )?;
+        for (i, d) in s.destinations.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO destinations (workspace_id, position, name, description) VALUES (?1, ?2, ?3, ?4)",
+                params![ws, i as i64, d.name, d.description],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn structure(&self, ws: i64) -> Result<Structure> {
+        let mut st = self.conn.prepare(
+            "SELECT name, description FROM destinations WHERE workspace_id = ?1 ORDER BY position",
+        )?;
+        let destinations = st
+            .query_map(params![ws], |r| {
+                Ok(Destination {
+                    name: r.get(0)?,
+                    description: r.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Structure { destinations })
+    }
+
+    // ----- Runs and moves -----
+
+    pub fn begin_run(&self, ws: i64, kind: &str, now: i64) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO runs (workspace_id, kind, started_at, state) VALUES (?1, ?2, ?3, 'running')",
+            params![ws, kind, now],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn finish_run(&self, run: i64, state: &str, now: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE runs SET state = ?1, finished_at = ?2 WHERE id = ?3",
+            params![state, now, run],
+        )?;
+        Ok(())
+    }
+
+    pub fn runs(&self, ws: i64) -> Result<Vec<RunRecord>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, started_at, state FROM runs WHERE workspace_id = ?1 ORDER BY id",
+        )?;
+        let rows = st
+            .query_map(params![ws], |r| {
+                Ok(RunRecord {
+                    id: r.get(0)?,
+                    started_at: r.get(1)?,
+                    state: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn add_run_dir(&self, run: i64, rel: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO run_dirs (run_id, path) VALUES (?1, ?2)",
+            params![run, rel],
+        )?;
+        Ok(())
+    }
+
+    pub fn run_dirs(&self, run: i64) -> Result<Vec<String>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT path FROM run_dirs WHERE run_id = ?1 ORDER BY length(path) DESC")?;
+        let rows = st
+            .query_map(params![run], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Records an intended move. The row is committed before this returns, so
+    /// it survives a crash during the move that follows (ADR 0003).
+    pub fn record_intended(&self, m: &MoveRecord) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO moves (run_id, dev, ino, size, mtime_ns, src, dst, destination, state, reason, fingerprint)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'intended', NULL, ?9)",
+            params![
+                m.run_id,
+                m.file.dev as i64,
+                m.file.ino as i64,
+                m.stamp.size as i64,
+                m.stamp.mtime_ns,
+                m.src,
+                m.dst,
+                m.destination,
+                m.fingerprint.map(|f| f.to_vec()),
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Records a planned move that was not performed.
+    pub fn record_skipped(&self, m: &MoveRecord, reason: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO moves (run_id, dev, ino, size, mtime_ns, src, dst, destination, state, reason, fingerprint)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'skipped', ?9, NULL)",
+            params![
+                m.run_id,
+                m.file.dev as i64,
+                m.file.ino as i64,
+                m.stamp.size as i64,
+                m.stamp.mtime_ns,
+                m.src,
+                m.dst,
+                m.destination,
+                reason,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_move_state(&self, id: i64, state: MoveState, reason: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE moves SET state = ?1, reason = ?2 WHERE id = ?3",
+            params![state.as_str(), reason, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn moves_of_run(&self, run: i64) -> Result<Vec<MoveRecord>> {
+        self.query_moves("WHERE run_id = ?1 ORDER BY id", params![run])
+    }
+
+    /// Moves in this Workspace that are still in effect and came from `src`.
+    pub fn done_moves_from(&self, ws: i64, src: &str) -> Result<Vec<MoveRecord>> {
+        self.query_moves(
+            "WHERE src = ?1 AND state = 'done' AND run_id IN (SELECT id FROM runs WHERE workspace_id = ?2) ORDER BY id",
+            params![src, ws],
+        )
+    }
+
+    /// Moves left `intended` by an interrupted Run.
+    pub fn intended_moves(&self, ws: i64) -> Result<Vec<MoveRecord>> {
+        self.query_moves(
+            "WHERE state = 'intended' AND run_id IN (SELECT id FROM runs WHERE workspace_id = ?1) ORDER BY id",
+            params![ws],
+        )
+    }
+
+    pub fn running_runs(&self, ws: i64) -> Result<Vec<i64>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT id FROM runs WHERE workspace_id = ?1 AND state = 'running'")?;
+        let rows = st
+            .query_map(params![ws], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    fn query_moves(&self, tail: &str, p: impl rusqlite::Params) -> Result<Vec<MoveRecord>> {
+        let sql = format!(
+            "SELECT id, run_id, dev, ino, size, mtime_ns, src, dst, destination, state, reason, fingerprint FROM moves {tail}"
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st
+            .query_map(p, |r| {
+                let fp: Option<Vec<u8>> = r.get(11)?;
+                Ok((
+                    MoveRecord {
+                        id: r.get(0)?,
+                        run_id: r.get(1)?,
+                        file: FileId {
+                            dev: r.get::<_, i64>(2)? as u64,
+                            ino: r.get::<_, i64>(3)? as u64,
+                        },
+                        stamp: Stamp {
+                            size: r.get::<_, i64>(4)? as u64,
+                            mtime_ns: r.get(5)?,
+                        },
+                        src: r.get(6)?,
+                        dst: r.get(7)?,
+                        destination: r.get(8)?,
+                        state: MoveState::Intended,
+                        reason: r.get(10)?,
+                        fingerprint: fp.and_then(|v| v.try_into().ok()),
+                    },
+                    r.get::<_, String>(9)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(mut m, s)| {
+                m.state = MoveState::parse(&s)?;
+                Ok(m)
+            })
+            .collect()
+    }
+}
+
+fn ws_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkspaceRecord> {
+    Ok(WorkspaceRecord {
+        id: r.get(0)?,
+        path: PathBuf::from(r.get::<_, String>(1)?),
+        id_on_disk: FileId {
+            dev: r.get::<_, i64>(2)? as u64,
+            ino: r.get::<_, i64>(3)? as u64,
+        },
+        library: r.get(4)?,
+        handed_over_at: r.get(5)?,
+    })
+}
+
+/// Held while a Run is active on a Workspace.
+pub struct RunLock {
+    _file: File,
+}

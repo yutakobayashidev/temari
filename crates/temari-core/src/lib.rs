@@ -1,1 +1,15 @@
 //! Shared file organization logic for Temari.
+//!
+//! Terms follow `GLOSSARY.md`; decisions are recorded in `docs/adr/`.
+
+pub mod catalog;
+pub mod classify;
+pub mod identity;
+pub mod jev;
+pub mod plan;
+pub mod run;
+pub mod store;
+pub mod structure;
+pub mod workspace;
+
+mod time;

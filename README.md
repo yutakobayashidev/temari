@@ -1,14 +1,35 @@
 # Temari
 
-Temari is a file organizer under redesign. The product model is being rebuilt from scratch; this workspace contains only an initial Rust scaffold. The `temari` binary currently exposes help and version information.
+Temari organizes the loose files in a folder you hand over to it. It proposes a small set of Destinations, shows every move before anything moves, records each move before and after it happens, and can undo any Run. Items whose names do not settle a single Destination stay where they are.
+
+Terms are defined in [GLOSSARY.md](GLOSSARY.md), and decisions are recorded in [docs/adr](docs/adr).
+
+## Usage
+
+Classification uses [Jev](https://docs.typesafe.ai). Set `TYPESAFEAI_API_KEY`, or point `TEMARI_JEV_KEY_FILE` at a file containing the key. File names, extensions, sizes, and modification dates are sent to Jev; contents are not read.
+
+```sh
+temari init ~/Downloads                      # hand the folder over
+temari -w ~/Downloads propose > structure.toml
+$EDITOR structure.toml                       # rename, rewrite, or remove Destinations
+temari -w ~/Downloads structure accept structure.toml
+temari -w ~/Downloads run --dry-run          # see the Plan
+temari -w ~/Downloads run                    # approve each Move Group, then move
+temari -w ~/Downloads undo                   # undo the latest Run
+temari -w ~/Downloads status
+```
+
+Folders that were already in the Workspace at handover are never touched. New files wait until they have been seen for a day and unchanged for ten minutes; `run --now` skips the wait. Organized Items go to `Temari Library/` inside the Workspace. Records live in `$XDG_STATE_HOME/temari` on Linux and `~/Library/Application Support/temari` on macOS, or in `$TEMARI_STATE_DIR`.
+
+Not built yet: answering Questions about Held Items, Automatic Organization, Content Reading, and continuing a Stopped Run.
 
 ## Development
 
-With Rust 1.88 or later, run:
+With Rust 1.89 or later, run:
 
 ```sh
-cargo run --locked -p temari-cli -- --help
 cargo test --locked --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
 On Nix, `nix develop` provides Cargo, Clippy, Rust, and rustfmt.

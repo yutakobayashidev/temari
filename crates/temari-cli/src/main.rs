@@ -1,9 +1,330 @@
-use clap::Parser;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use temari_core::catalog;
+use temari_core::classify::{Classifier, Thresholds, propose};
+use temari_core::jev::Jev;
+use temari_core::plan::{PlannedMove, make_plan};
+use temari_core::run::{apply, recover, undo_run};
+use temari_core::store::Store;
+use temari_core::structure::Structure;
+use temari_core::workspace::{self, Readiness, State};
 
 #[derive(Parser)]
 #[command(name = "temari", version, about = "Organize files from the terminal")]
-struct Cli {}
+struct Cli {
+    /// The Workspace to act on.
+    #[arg(short, long, global = true, default_value = ".")]
+    workspace: PathBuf,
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Hand a folder over to Temari.
+    Init { path: PathBuf },
+    /// Propose a Structure from the built-in catalog, as TOML to edit.
+    Propose {
+        /// Catalog entries need at least this many clearly fitting Items.
+        #[arg(long, default_value_t = 3)]
+        min_items: usize,
+    },
+    /// Show or accept the Structure.
+    Structure {
+        #[command(subcommand)]
+        action: StructureCmd,
+    },
+    /// Make a Plan, approve it Move Group by Move Group, and apply it.
+    Run {
+        /// Show the Plan without moving anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Approve every Move Group without asking.
+        #[arg(long)]
+        yes: bool,
+        /// Treat every Item as eligible now, ignoring waiting time.
+        #[arg(long)]
+        now: bool,
+    },
+    /// Undo a Run (the latest by default).
+    Undo {
+        #[arg(long)]
+        run: Option<i64>,
+    },
+    /// Show the Workspace's Structure, Runs, and Items.
+    Status,
+}
+
+#[derive(Subcommand)]
+enum StructureCmd {
+    Show,
+    /// Accept a Structure written as TOML.
+    Accept {
+        file: PathBuf,
+    },
+}
 
 fn main() {
-    Cli::parse();
+    if let Err(e) = real_main() {
+        eprintln!("temari: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn real_main() -> Result<()> {
+    let cli = Cli::parse();
+    let mut store = Store::open_default()?;
+    match cli.command {
+        Cmd::Init { path } => {
+            let ws = workspace::hand_over(&mut store, &path)?;
+            println!("Handed over {}.", ws.path.display());
+            println!(
+                "Next: `temari -w {} propose > structure.toml`, edit it, then `structure accept`.",
+                shell(&ws.path)
+            );
+        }
+        Cmd::Propose { min_items } => {
+            let ws = workspace::open(&store, &cli.workspace)?;
+            let items = workspace::scan(
+                &store,
+                &ws,
+                Readiness {
+                    wait_secs: 0,
+                    stable_secs: 0,
+                },
+            )?;
+            let facts: Vec<_> = items.iter().map(|i| i.facts()).collect();
+            if facts.is_empty() {
+                bail!("there are no loose Items to base a proposal on");
+            }
+            eprintln!("Asking Jev about {} Items…", facts.len());
+            let s = propose(&Jev::from_env()?, &facts, &catalog::japanese(), min_items)?;
+            if s.destinations.is_empty() {
+                bail!(
+                    "no catalog entry fits at least {min_items} Items; write a Structure by hand"
+                );
+            }
+            print!("{}", s.to_toml()?);
+        }
+        Cmd::Structure {
+            action: StructureCmd::Show,
+        } => {
+            let ws = workspace::open(&store, &cli.workspace)?;
+            print!("{}", store.structure(ws.id)?.to_toml()?);
+        }
+        Cmd::Structure {
+            action: StructureCmd::Accept { file },
+        } => {
+            let ws = workspace::open(&store, &cli.workspace)?;
+            let s = Structure::from_toml(&std::fs::read_to_string(&file)?)?;
+            store.set_structure(ws.id, &s)?;
+            println!("Accepted {} Destinations.", s.destinations.len());
+        }
+        Cmd::Run { dry_run, yes, now } => {
+            let ws = workspace::open(&store, &cli.workspace)?;
+            let recovered = recover(&store, &ws)?;
+            if recovered > 0 {
+                println!("Settled {recovered} moves left by an interrupted Run.");
+            }
+            let readiness = if now {
+                Readiness {
+                    wait_secs: 0,
+                    stable_secs: 0,
+                }
+            } else {
+                Readiness::default()
+            };
+            let jev = Jev::from_env()?;
+            run(&store, &ws, &jev, readiness, dry_run, yes)?;
+        }
+        Cmd::Undo { run } => {
+            let ws = workspace::open(&store, &cli.workspace)?;
+            let id = match run {
+                Some(id) => id,
+                None => store
+                    .runs(ws.id)?
+                    .last()
+                    .map(|r| r.id)
+                    .context("no Runs yet")?,
+            };
+            let r = undo_run(&store, &ws, id)?;
+            println!(
+                "Run {id}: returned {} Items, removed {} empty folders.",
+                r.returned, r.removed_dirs
+            );
+            for (item, why) in r.kept {
+                println!("  kept {item}: {why}");
+            }
+        }
+        Cmd::Status => {
+            let ws = workspace::open(&store, &cli.workspace)?;
+            println!("Workspace: {}", ws.path.display());
+            let s = store.structure(ws.id)?;
+            println!(
+                "Destinations: {}",
+                s.destinations
+                    .iter()
+                    .map(|d| d.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let items = workspace::scan(&store, &ws, Readiness::default())?;
+            let count = |st| items.iter().filter(|i| i.state == st).count();
+            println!(
+                "Items: {} eligible, {} waiting, {} moved back",
+                count(State::Eligible),
+                count(State::Waiting),
+                count(State::MovedBack)
+            );
+            for r in store.runs(ws.id)? {
+                let moves = store.moves_of_run(r.id)?;
+                let done = moves
+                    .iter()
+                    .filter(|m| m.state == temari_core::store::MoveState::Done)
+                    .count();
+                println!("Run {}: {} ({} moves in effect)", r.id, r.state, done);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run(
+    store: &Store,
+    ws: &temari_core::store::WorkspaceRecord,
+    classifier: &dyn Classifier,
+    readiness: Readiness,
+    dry_run: bool,
+    yes: bool,
+) -> Result<()> {
+    let plan = make_plan(store, ws, classifier, Thresholds::MANUAL, readiness)?;
+    let order: Vec<String> = store
+        .structure(ws.id)?
+        .destinations
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    println!(
+        "Plan: {} moves, {} held, {} waiting, {} moved back.",
+        plan.moves.len(),
+        plan.held.len(),
+        plan.waiting.len(),
+        plan.moved_back.len()
+    );
+    let mut approved: Vec<PlannedMove> = Vec::new();
+    for group in plan.groups(&order) {
+        println!("\n{} — {} Items", group.destination, group.moves.len());
+        for m in group.moves.iter().take(5) {
+            println!("  {}", m.item.name);
+        }
+        if group.moves.len() > 5 {
+            println!("  … and {} more", group.moves.len() - 5);
+        }
+        if dry_run {
+            continue;
+        }
+        let mut moves: Vec<PlannedMove> = group.moves.iter().map(|m| (*m).clone()).collect();
+        loop {
+            if yes {
+                approved.extend(moves);
+                break;
+            }
+            match ask("[a]pprove, [d]ecline, [i]nspect? ")?.as_str() {
+                "a" => {
+                    approved.extend(moves);
+                    break;
+                }
+                "d" => break,
+                "i" => moves = inspect(moves)?,
+                _ => continue,
+            }
+        }
+    }
+    if !plan.held.is_empty() {
+        println!("\nHeld (no single Destination clearly fits; they stay in place):");
+        for h in plan.held.iter().take(10) {
+            println!("  {}", h.item.name);
+        }
+        if plan.held.len() > 10 {
+            println!("  … and {} more", plan.held.len() - 10);
+        }
+    }
+    if dry_run || approved.is_empty() {
+        println!("\nNothing moved.");
+        return Ok(());
+    }
+    let report = apply(store, ws, &approved, &AtomicBool::new(false))?;
+    println!("\nRun {}: moved {} Items.", report.run_id, report.done);
+    for (item, why) in &report.skipped {
+        println!("  skipped {item}: {why}");
+    }
+    println!(
+        "Undo with `temari -w {} undo --run {}`.",
+        shell(&ws.path),
+        report.run_id
+    );
+    Ok(())
+}
+
+/// Opens the moves in `$EDITOR`; deleting a line drops that move.
+fn inspect(moves: Vec<PlannedMove>) -> Result<Vec<PlannedMove>> {
+    let dir = std::env::temp_dir().join(format!("temari-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join("move-group.txt");
+    let mut text = String::from("# Delete a line to drop that move. Save and quit to continue.\n");
+    for m in &moves {
+        text.push_str(&m.item.name);
+        text.push('\n');
+    }
+    std::fs::write(&file, text)?;
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| "vi".into());
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(format!("{editor} \"$1\""))
+        .arg("sh")
+        .arg(&file)
+        .status()?;
+    if !status.success() {
+        bail!("{editor} exited with {status}");
+    }
+    let kept: std::collections::HashSet<String> = std::fs::read_to_string(&file)?
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(str::to_string)
+        .collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    let moves: Vec<_> = moves
+        .into_iter()
+        .filter(|m| kept.contains(&m.item.name))
+        .collect();
+    println!("  {} moves remain in this group.", moves.len());
+    Ok(moves)
+}
+
+fn ask(prompt: &str) -> Result<String> {
+    print!("{prompt}");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    if io::stdin().lock().read_line(&mut line)? == 0 {
+        bail!("input closed");
+    }
+    Ok(line.trim().to_lowercase())
+}
+
+fn shell(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
+    {
+        s.into_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }

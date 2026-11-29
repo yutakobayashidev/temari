@@ -10,4 +10,6 @@ name = "temari"
 path = "src/main.rs"
 
 [dependencies]
+anyhow = "1.0.105"
 clap.workspace = true
+temari-core = { version = "0.1.0", path = "../temari-core" }

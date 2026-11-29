@@ -1,0 +1,133 @@
+//! Plans and Move Groups (ADR 0002).
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use anyhow::{Result, bail};
+
+use crate::classify::{Classifier, Judgement, Thresholds};
+use crate::store::{Store, WorkspaceRecord};
+use crate::workspace::{self, Readiness, ScannedItem, State};
+
+#[derive(Clone, Debug)]
+pub struct PlannedMove {
+    pub item: ScannedItem,
+    pub destination: String,
+    /// Target path relative to the Workspace.
+    pub dst: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct HeldItem {
+    pub item: ScannedItem,
+    pub judgement: Judgement,
+}
+
+/// The moves proposed for one Run, plus the Items held and still waiting.
+#[derive(Clone, Debug, Default)]
+pub struct Plan {
+    pub moves: Vec<PlannedMove>,
+    pub held: Vec<HeldItem>,
+    pub waiting: Vec<ScannedItem>,
+    pub moved_back: Vec<ScannedItem>,
+}
+
+/// All moves of a Plan that go to the same Destination.
+#[derive(Clone, Debug)]
+pub struct MoveGroup<'a> {
+    pub destination: &'a str,
+    pub moves: Vec<&'a PlannedMove>,
+}
+
+impl Plan {
+    /// Move Groups in Structure order.
+    pub fn groups<'a>(&'a self, order: &'a [String]) -> Vec<MoveGroup<'a>> {
+        order
+            .iter()
+            .filter_map(|d| {
+                let moves: Vec<_> = self.moves.iter().filter(|m| &m.destination == d).collect();
+                (!moves.is_empty()).then_some(MoveGroup {
+                    destination: d.as_str(),
+                    moves,
+                })
+            })
+            .collect()
+    }
+}
+
+pub fn make_plan(
+    store: &Store,
+    ws: &WorkspaceRecord,
+    classifier: &dyn Classifier,
+    thresholds: Thresholds,
+    readiness: Readiness,
+) -> Result<Plan> {
+    let structure = store.structure(ws.id)?;
+    if structure.destinations.is_empty() {
+        bail!("this Workspace has no accepted Structure yet");
+    }
+    let mut plan = Plan::default();
+    let mut eligible = Vec::new();
+    for item in workspace::scan(store, ws, readiness)? {
+        match item.state {
+            State::Eligible => eligible.push(item),
+            State::Waiting => plan.waiting.push(item),
+            State::MovedBack => plan.moved_back.push(item),
+        }
+    }
+    let facts: Vec<_> = eligible.iter().map(ScannedItem::facts).collect();
+    let judgements = if facts.is_empty() {
+        Vec::new()
+    } else {
+        classifier.judge_structure(&facts, &structure)?
+    };
+    let mut taken = HashSet::new();
+    for (item, judgement) in eligible.into_iter().zip(judgements) {
+        if thresholds.accepts(&judgement) && structure.get(&judgement.choice).is_some() {
+            let dst = free_target(
+                &ws.path,
+                &ws.library,
+                &judgement.choice,
+                &item.name,
+                &mut taken,
+            );
+            plan.moves.push(PlannedMove {
+                item,
+                destination: judgement.choice,
+                dst,
+            });
+        } else {
+            plan.held.push(HeldItem { item, judgement });
+        }
+    }
+    Ok(plan)
+}
+
+/// Picks `Library/Destination/name`, adding " (2)", " (3)", … before the
+/// extension when the name is already taken on disk or in this Plan.
+fn free_target(
+    root: &Path,
+    library: &str,
+    dest: &str,
+    name: &str,
+    taken: &mut HashSet<String>,
+) -> String {
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    let mut n = 1;
+    loop {
+        let candidate = if n == 1 {
+            name.to_string()
+        } else {
+            format!("{stem} ({n}){ext}")
+        };
+        let rel = format!("{library}/{dest}/{candidate}");
+        if !taken.contains(&rel) && !root.join(&rel).exists() {
+            taken.insert(rel.clone());
+            return rel;
+        }
+        n += 1;
+    }
+}
