@@ -1,4 +1,4 @@
-# Propose a small, flat Structure from a built-in catalog
+# Propose a small, shallow Structure from a built-in catalog
 
 ## Status
 
@@ -16,18 +16,19 @@ In the Jev experiment, letting Jev choose from a 42-entry catalog produced 17 De
 
 Temari ships a built-in catalog of coarse, general Destinations, each with a name and description written at the basic level, such as receipts, photos, or source code. To propose a Structure, Temari asks Jev which catalog entry each representative Item belongs to, and proposes only the entries that enough Items clearly fit. The user renames, rewrites, removes, or adds Destinations before accepting the proposal. No generative model is involved.
 
-Destinations sit in one flat level directly under the Library, with no nesting. Each Item goes to exactly one Destination. The proposal starts small, about ten Destinations or fewer, and grows only where Held Items accumulate. When a Destination grows well beyond about 21 Items, Temari may suggest splitting it into sibling Destinations, but it never splits on its own.
+Destinations sit in one level directly under the Library, and the proposal starts small, about ten Destinations or fewer. New Destinations are added only where Held Items accumulate. Each Item goes to exactly one Destination. When a Destination holds several dozen Items, Temari may suggest one level of subdivisions inside it, preferring subdivisions by year, which need no classification, over subdivisions by kind. The Library therefore never exceeds two levels below it. Temari never subdivides or restructures on its own. The size that triggers a suggestion is a starting value to be tuned in use, not a fixed number.
 
 Classification against the accepted Structure stays as ADR 0006 decided: a choice plus a separate scope question per Item, with stricter thresholds for automatic Runs.
 
 ## Consequences
 
-Setting up a Workspace costs only Jev requests. Proposals are as good as the catalog, so writing and maintaining catalog descriptions becomes part of Temari's own work, and Destinations the catalog lacks must come from the user. Flat, coarse Destinations keep paths short and Items in places users can remember, at the cost of large Destinations in big Workspaces until the user accepts a split.
+Setting up a Workspace costs only Jev requests. Proposals are as good as the catalog, so writing and maintaining catalog descriptions becomes part of Temari's own work, and Destinations the catalog lacks must come from the user. Few, coarse Destinations keep paths short and Items in places users can remember. Large Destinations stay large until the user accepts a subdivision, and year subdivisions add a second level only where volume calls for it. Bergman et al.'s 21-item trade-off is a ratio of regression coefficients that explains 22 percent of retrieval time and was measured on navigation through self-made folders, so it informs the trigger without fixing it.
 
 ## Considered Options
 
 - Draft the Structure with a generative model, as ADR 0006 decided and Sparkle does. Rejected because it adds a costly dependency for a step a catalog and Jev can cover.
 - Have the user write every Destination. Rejected because description quality drives accuracy and a blank page produces weak descriptions.
 - Use a fine catalog and propose every entry with Items. Rejected because the 17-entry Structure made more unsafe moves than 10 coarse Destinations, and the literature finds fine schemes abandoned.
-- Nest Destinations in a hierarchy. Rejected because each level costs retrieval time, and people's collections are already broad and shallow at the top.
+- Nest Destinations freely. Rejected because each level costs retrieval time, and three levels performed worse than two in Larson and Czerwinski's study.
+- Keep Destinations strictly flat and split large ones into siblings. Rejected because a Workspace receiving thousands of files would need dozens of top-level Destinations, far beyond the 15 to 18 top-level folders Dinneen et al. observed.
 - Allow an Item in several Destinations, like tags. Rejected because people rarely use multiple classification and retrieve tagged items more slowly.
