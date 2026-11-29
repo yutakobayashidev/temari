@@ -43,6 +43,18 @@ pub(crate) fn apply_as(
 ) -> Result<RunReport> {
     let _lock = store.lock(ws)?;
     recover_locked(store, ws)?;
+    apply_locked(store, ws, approved, stop, kind)
+}
+
+/// [`apply_as`] for a caller that already holds the Run lock and has
+/// recovered interrupted Runs.
+pub(crate) fn apply_locked(
+    store: &Store,
+    ws: &WorkspaceRecord,
+    approved: &[PlannedMove],
+    stop: &dyn Fn() -> bool,
+    kind: &str,
+) -> Result<RunReport> {
     let run_id = store.begin_run(ws.id, kind, now_secs())?;
     let planned: Vec<MoveRecord> = approved
         .iter()

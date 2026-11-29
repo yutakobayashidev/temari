@@ -1,10 +1,11 @@
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use temari_core::automatic::{self, Notification, Notifier, Outcome as AutoOutcome, Permission};
 use temari_core::catalog;
 use temari_core::classify::{Classifier, Thresholds, propose};
 use temari_core::drift::{self, Drift, DriftKind, DriftOutcome};
@@ -12,6 +13,7 @@ use temari_core::jev::Jev;
 use temari_core::plan::{HoldReason, PlannedMove, make_plan};
 use temari_core::questions::{self, Outcome};
 use temari_core::run::{RunReport, apply, continue_run, recover, undo_move, undo_run};
+use temari_core::shell::quote as shell;
 use temari_core::store::{DriftQuestionRecord, MoveState, QuestionRecord, Store, WorkspaceRecord};
 use temari_core::structure::{Destination, Structure};
 use temari_core::workspace::{self, Readiness, State};
@@ -67,6 +69,13 @@ enum Cmd {
         /// Continue a Stopped Run instead of making a new Plan.
         #[arg(long = "continue", conflicts_with_all = ["dry_run", "yes", "now"])]
         continue_: bool,
+        /// Run as Automatic Organization: apply the Plan without approval, with
+        /// stricter thresholds, only if `temari auto enable` granted it.
+        #[arg(long, conflicts_with_all = ["dry_run", "yes", "now", "continue_"])]
+        auto: bool,
+        /// With `--auto`, organize every Workspace whose permission is granted.
+        #[arg(long, requires = "auto")]
+        all: bool,
         /// The Stopped Run to continue (the latest by default).
         #[arg(long, requires = "continue_")]
         run: Option<i64>,
@@ -78,6 +87,11 @@ enum Cmd {
         /// Undo only this move; `status` lists move ids.
         #[arg(long = "move")]
         move_: Option<i64>,
+    },
+    /// Grant or withdraw the permission for Automatic Organization.
+    Auto {
+        #[command(subcommand)]
+        action: AutoCmd,
     },
     /// Answer open Questions about Structure Drift and Held Items, one at a time.
     Questions {
@@ -91,6 +105,14 @@ enum Cmd {
     Exclude { name: String },
     /// Remove an Exclusion, so Temari may organize the Item again.
     Include { name: String },
+}
+
+#[derive(Subcommand)]
+enum AutoCmd {
+    /// Let hourly automatic Runs organize this Workspace without approval.
+    Enable,
+    /// Stop automatic Runs for this Workspace.
+    Disable,
 }
 
 #[derive(Subcommand)]
@@ -224,8 +246,13 @@ fn real_main() -> Result<()> {
             yes,
             now,
             continue_,
+            auto,
+            all,
             run: run_id,
         } => {
+            if auto {
+                return run_automatic(&store, (!all).then_some(cli.workspace.as_path()));
+            }
             let ws = workspace::open(&store, &cli.workspace)?;
             let recovered = recover(&store, &ws)?;
             if recovered > 0 {
@@ -291,6 +318,10 @@ fn real_main() -> Result<()> {
                     .join(", ")
             );
             print_drifts(&drift::sync(&store, &ws)?);
+            match automatic::permission(&store, &ws)? {
+                Permission::On => println!("Automatic Organization: on"),
+                Permission::Off(why) => println!("Automatic Organization: off ({why})"),
+            }
             let items = workspace::scan(&store, &ws, Readiness::default())?;
             questions::close_settled(&store, &ws, &items)?;
             let count = |st| items.iter().filter(|i| i.state == st).count();
@@ -331,6 +362,30 @@ fn real_main() -> Result<()> {
                 }
             }
             print_open_questions(&store, &ws)?;
+        }
+        Cmd::Auto {
+            action: AutoCmd::Enable,
+        } => {
+            let ws = workspace::open(&store, &cli.workspace)?;
+            if automatic::enable(&store, &ws)? {
+                println!(
+                    "Automatic Organization is on for {}. Hourly automatic Runs move Items \
+                     without asking; `temari undo` still returns them.",
+                    ws.path.display()
+                );
+            } else {
+                println!("Automatic Organization is already on.");
+            }
+        }
+        Cmd::Auto {
+            action: AutoCmd::Disable,
+        } => {
+            let ws = workspace::open(&store, &cli.workspace)?;
+            if automatic::disable(&store, &ws)? {
+                println!("Automatic Organization is off for {}.", ws.path.display());
+            } else {
+                println!("Automatic Organization was not on.");
+            }
         }
         Cmd::Questions { now } => {
             let ws = workspace::open(&store, &cli.workspace)?;
@@ -623,6 +678,91 @@ fn run(
     print_report(store, ws, &report)
 }
 
+/// Runs Automatic Organization for one Workspace, or for every Workspace when
+/// `only` is `None`. A Workspace that fails is reported and the others still
+/// run; the command fails at the end if any did.
+fn run_automatic(store: &Store, only: Option<&std::path::Path>) -> Result<()> {
+    let targets = match only {
+        Some(path) => vec![workspace::open(store, path)?],
+        None => store.workspaces()?,
+    };
+    let notifier = Notifier::from_env();
+    // The key is read only when a Workspace actually runs.
+    let mut jev = None;
+    let mut failed = 0;
+    for rec in targets {
+        let path = rec.path.display().to_string();
+        let result = (|| -> Result<AutoOutcome> {
+            // Skip without touching the disk or reading the key, so a
+            // Workspace on an unmounted disk without the permission is not an
+            // error. `automatic::run` checks again under the Run lock.
+            if let Permission::Off(why) = automatic::permission(store, &rec)? {
+                return Ok(AutoOutcome::NotPermitted(why));
+            }
+            let ws = workspace::open(store, &rec.path)?;
+            if ws.id != rec.id {
+                bail!("a different Workspace is now at this path");
+            }
+            let jev = match &jev {
+                Some(j) => j,
+                None => jev.insert(Jev::from_env()?),
+            };
+            automatic::run(store, &ws, jev, Readiness::default(), &notifier)
+        })();
+        match result {
+            Ok(outcome) => print_automatic(&path, outcome),
+            Err(e) => {
+                failed += 1;
+                eprintln!("{path}: automatic Run failed: {e:#}");
+            }
+        }
+    }
+    if failed > 0 {
+        bail!("automatic Runs failed for {failed} Workspaces");
+    }
+    Ok(())
+}
+
+fn print_automatic(path: &str, outcome: AutoOutcome) {
+    let r = match outcome {
+        AutoOutcome::Busy => {
+            println!("{path}: skipped; another Run is active.");
+            return;
+        }
+        AutoOutcome::NotPermitted(why) => {
+            println!("{path}: skipped; Automatic Organization is off ({why}).");
+            return;
+        }
+        AutoOutcome::Ran(r) => r,
+    };
+    match &r.report {
+        Some(report) => {
+            println!(
+                "{path}: Run {} moved {} Items, {} held, {} waiting.",
+                report.run_id, report.done, r.held, r.waiting
+            );
+            for (item, why) in &report.skipped {
+                println!("  skipped {item}: {why}");
+            }
+        }
+        None => println!(
+            "{path}: nothing moved, {} held, {} waiting.",
+            r.held, r.waiting
+        ),
+    }
+    if let Some(why) = &r.withdrawn {
+        println!("  Automatic Organization was withdrawn: {why}.");
+    }
+    match r.notification {
+        Notification::NotNeeded | Notification::Sent => {}
+        Notification::Logged { message } => println!("  {message}"),
+        Notification::Failed { message, error } => {
+            eprintln!("  notification command failed: {error}");
+            println!("  {message}");
+        }
+    }
+}
+
 /// Ctrl-C during the moves stops before the next move (a Stopped Run).
 fn stop_on_ctrl_c() -> Result<impl Fn() -> bool> {
     static STOP: AtomicBool = AtomicBool::new(false);
@@ -714,15 +854,4 @@ fn ask_line(prompt: &str) -> Result<Option<String>> {
         return Ok(None);
     }
     Ok(Some(line.trim().to_string()))
-}
-
-fn shell(p: &Path) -> String {
-    let s = p.to_string_lossy();
-    if s.chars()
-        .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
-    {
-        s.into_owned()
-    } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
-    }
 }
