@@ -94,10 +94,7 @@ fn fixture() -> Fixture {
         .set_structure(
             ws.id,
             &Structure {
-                destinations: vec![Destination {
-                    name: "書類".into(),
-                    description: "請求書や契約書".into(),
-                }],
+                destinations: vec![Destination::new("書類", "請求書や契約書")],
             },
         )
         .unwrap();

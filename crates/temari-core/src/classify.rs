@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 
-use crate::structure::{Destination, Structure};
+use crate::structure::{Destination, Structure, Subdivision};
 
 /// What a classifier knows about an Item.
 #[derive(Clone, Debug)]
@@ -71,14 +71,14 @@ pub const PROPOSAL_THRESHOLDS: Thresholds = Thresholds {
     scope: 0.5,
 };
 
-/// Builds a Structure Proposal from catalog entries that at least `min_items`
-/// Items clearly fit, most-fitted first, capped at the Structure limit (ADR 0007).
-pub fn propose(
+/// Catalog entries that at least `min_items` Items clearly fit, most-fitted
+/// first; ties keep catalog order.
+fn fitting<'a>(
     classifier: &dyn Classifier,
     items: &[ItemFacts],
-    catalog: &[Destination],
+    catalog: &'a [Destination],
     min_items: usize,
-) -> Result<Structure> {
+) -> Result<Vec<&'a Destination>> {
     let judgements = classifier.judge(items, catalog)?;
     let mut counts: Vec<(usize, &Destination)> = catalog.iter().map(|d| (0, d)).collect();
     for j in judgements.iter().filter(|j| PROPOSAL_THRESHOLDS.accepts(j)) {
@@ -88,8 +88,38 @@ pub fn propose(
     }
     counts.retain(|(n, _)| *n >= min_items);
     counts.sort_by_key(|c| std::cmp::Reverse(c.0));
-    counts.truncate(crate::structure::MAX_DESTINATIONS);
+    Ok(counts.into_iter().map(|(_, d)| d).collect())
+}
+
+/// Builds a Structure Proposal from catalog entries that at least `min_items`
+/// Items clearly fit, most-fitted first, capped at the Structure limit (ADR 0007).
+pub fn propose(
+    classifier: &dyn Classifier,
+    items: &[ItemFacts],
+    catalog: &[Destination],
+    min_items: usize,
+) -> Result<Structure> {
+    let mut found = fitting(classifier, items, catalog, min_items)?;
+    found.truncate(crate::structure::MAX_DESTINATIONS);
     Ok(Structure {
-        destinations: counts.into_iter().map(|(_, d)| d.clone()).collect(),
+        destinations: found.into_iter().cloned().collect(),
     })
+}
+
+/// Items a Subdivision candidate must clearly fit to be proposed (ADR 0011).
+pub const SUBDIVISION_MIN_ITEMS: usize = 5;
+
+/// Proposes the candidates that at least `min_items` of the Items directly in
+/// a Destination clearly fit, most-fitted first (ADR 0011).
+pub fn propose_subdivisions(
+    classifier: &dyn Classifier,
+    items: &[ItemFacts],
+    candidates: &[Subdivision],
+    min_items: usize,
+) -> Result<Vec<Subdivision>> {
+    let choices: Vec<Destination> = candidates.iter().map(Subdivision::as_choice).collect();
+    Ok(fitting(classifier, items, &choices, min_items)?
+        .into_iter()
+        .map(|d| Subdivision::new(d.name.clone(), d.description.clone()))
+        .collect())
 }
