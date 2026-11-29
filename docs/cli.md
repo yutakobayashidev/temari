@@ -16,7 +16,7 @@ A command lists open Questions one at a time and offers the answers that fit eac
 
 ## Learning about new Questions
 
-After an automatic Run that opens new Questions, Temari sends one desktop notification with the number of new Questions. The status command and the end of every manual Run also show how many Questions are open, and list Destinations in Structure Drift.
+After an automatic Run that opens new Questions, Temari runs the configured notification command once with the number of new Questions (ADR 0009). The status command and the end of every manual Run also show how many Questions are open, and list Destinations in Structure Drift.
 
 ## Reconnecting a Workspace
 
