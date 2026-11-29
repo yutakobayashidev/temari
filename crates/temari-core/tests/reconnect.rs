@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use temari_core::classify::{Classifier, ItemFacts, Judgement, Thresholds};
+use temari_core::drift::{self, DriftKind, DriftOutcome};
 use temari_core::plan::make_plan;
 use temari_core::run::{apply, continue_run, undo_move, undo_run};
 use temari_core::store::{MoveState, Store, WorkspaceRecord};
@@ -279,4 +280,60 @@ fn reconnecting_needs_a_recorded_old_path_and_a_folder_that_is_not_a_workspace()
         .unwrap_err()
         .to_string();
     assert!(err.contains("already a Workspace"), "{err}");
+}
+
+#[test]
+fn destination_folders_are_found_by_name_after_reconnecting() {
+    let mut fx = fixture(&["invoice.pdf"]);
+    organize(&fx.store, &fx.ws);
+    let copy = fx.tmp.path().join("Copy");
+    copy_tree(&fx.root, &copy);
+    let r = workspace::prepare_reconnect(&fx.store, &copy, &fx.root).unwrap();
+    let ws = workspace::reconnect(&mut fx.store, r).unwrap();
+
+    assert!(drift::detect(&fx.store, &ws).unwrap().is_empty());
+
+    // The copied folder is the Destination's folder now, so renaming it is Drift.
+    fs::rename(
+        copy.join("Temari Library/書類"),
+        copy.join("Temari Library/紙"),
+    )
+    .unwrap();
+    let drifts = drift::detect(&fx.store, &ws).unwrap();
+    assert_eq!(drifts[0].kind, DriftKind::Renamed { to: "紙".into() });
+}
+
+#[test]
+fn a_destination_renamed_before_reconnecting_stays_in_drift() {
+    let mut fx = fixture(&["invoice.pdf"]);
+    organize(&fx.store, &fx.ws);
+    fs::rename(
+        fx.root.join("Temari Library/書類"),
+        fx.root.join("Temari Library/紙"),
+    )
+    .unwrap();
+    assert_eq!(drift::open(&fx.store, &fx.ws).unwrap().len(), 1);
+    let copy = fx.tmp.path().join("Copy");
+    copy_tree(&fx.root, &copy);
+    let r = workspace::prepare_reconnect(&fx.store, &copy, &fx.root).unwrap();
+    let ws = workspace::reconnect(&mut fx.store, r).unwrap();
+
+    // The old identity is not searched for, and nothing makes the old name again.
+    let open = drift::open(&fx.store, &ws).unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].1.kind, DriftKind::Missing);
+    fs::write(copy.join("receipt.pdf"), "receipt").unwrap();
+    let plan = make_plan(&fx.store, &ws, &AlwaysSure, Thresholds::MANUAL, NOW).unwrap();
+    assert!(plan.moves.is_empty());
+    assert!(!copy.join("Temari Library/書類").exists());
+
+    // Recreating resolves it with a new folder under the old name.
+    assert_eq!(
+        drift::recreate(&fx.store, &ws, &open[0].0).unwrap(),
+        DriftOutcome::Resolved
+    );
+    assert!(drift::detect(&fx.store, &ws).unwrap().is_empty());
+    organize(&fx.store, &ws);
+    assert!(copy.join("Temari Library/書類/receipt.pdf").exists());
+    assert!(copy.join("Temari Library/紙/invoice.pdf").exists());
 }

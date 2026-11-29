@@ -7,11 +7,12 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use temari_core::catalog;
 use temari_core::classify::{Classifier, Thresholds, propose};
+use temari_core::drift::{self, Drift, DriftKind, DriftOutcome};
 use temari_core::jev::Jev;
-use temari_core::plan::{PlannedMove, make_plan};
+use temari_core::plan::{HoldReason, PlannedMove, make_plan};
 use temari_core::questions::{self, Outcome};
 use temari_core::run::{RunReport, apply, continue_run, recover, undo_move, undo_run};
-use temari_core::store::{MoveState, QuestionRecord, Store, WorkspaceRecord};
+use temari_core::store::{DriftQuestionRecord, MoveState, QuestionRecord, Store, WorkspaceRecord};
 use temari_core::structure::{Destination, Structure};
 use temari_core::workspace::{self, Readiness, State};
 
@@ -78,13 +79,13 @@ enum Cmd {
         #[arg(long = "move")]
         move_: Option<i64>,
     },
-    /// Answer open Questions about Held Items, one at a time.
+    /// Answer open Questions about Structure Drift and Held Items, one at a time.
     Questions {
         /// Allow moving Items that changed in the last ten minutes.
         #[arg(long)]
         now: bool,
     },
-    /// Show the Workspace's Structure, Runs, Items, and open Questions.
+    /// Show the Workspace's Structure, Structure Drift, Runs, Items, and open Questions.
     Status,
     /// Tell Temari never to organize an Item directly under the Workspace.
     Exclude { name: String },
@@ -289,6 +290,7 @@ fn real_main() -> Result<()> {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
+            print_drifts(&drift::sync(&store, &ws)?);
             let items = workspace::scan(&store, &ws, Readiness::default())?;
             questions::close_settled(&store, &ws, &items)?;
             let count = |st| items.iter().filter(|i| i.state == st).count();
@@ -347,6 +349,17 @@ fn real_main() -> Result<()> {
     Ok(())
 }
 
+fn print_drifts(drifts: &[Drift]) {
+    if drifts.is_empty() {
+        println!("Structure Drift: none.");
+        return;
+    }
+    println!("Structure Drift (nothing moves into these Destinations until resolved):");
+    for d in drifts {
+        println!("  {}: {}", d.destination, d.describe());
+    }
+}
+
 fn print_open_questions(store: &Store, ws: &WorkspaceRecord) -> Result<()> {
     let n = store.open_question_count(ws.id)?;
     if n == 0 {
@@ -363,16 +376,43 @@ fn print_open_questions(store: &Store, ws: &WorkspaceRecord) -> Result<()> {
 /// Asks each open Question in turn. Every answer is kept as soon as it is
 /// given, so stopping partway (end of input or Ctrl-C) loses nothing.
 fn answer_questions(store: &mut Store, ws: &WorkspaceRecord, readiness: Readiness) -> Result<()> {
+    // Drift first: resolving it can change where Held Items may go.
+    let drifts = drift::open(store, ws)?;
     let open = questions::open(store, ws, readiness)?;
-    if open.is_empty() {
+    if drifts.is_empty() && open.is_empty() {
         println!("No open Questions.");
         return Ok(());
     }
-    let total = open.len();
+    let total = drifts.len() + open.len();
+    for (i, (q, d)) in drifts.iter().enumerate() {
+        println!(
+            "\n[{}/{total}] Destination {} — {}.",
+            i + 1,
+            q.destination,
+            d.describe()
+        );
+        let Some(outcome) = answer_drift(store, ws, q, d)? else {
+            println!("\nStopped. Answers so far are kept.");
+            return print_open_questions(store, ws);
+        };
+        match outcome {
+            None => println!(
+                "  Left open. Nothing moves into {} meanwhile.",
+                q.destination
+            ),
+            Some(DriftOutcome::Resolved) => {
+                println!("  Resolved. The next Run classifies Held Items again.")
+            }
+            Some(DriftOutcome::NotResolved(why)) => {
+                println!("  Not resolved ({why}); the Question stays open.")
+            }
+            Some(DriftOutcome::Closed(why)) => println!("  Closed without an answer: {why}."),
+        }
+    }
     for (i, q) in open.iter().enumerate() {
         println!(
             "\n[{}/{total}] {} — no single Destination clearly fits it.",
-            i + 1,
+            drifts.len() + i + 1,
             q.name
         );
         let Some(outcome) = answer_one(store, ws, q, readiness)? else {
@@ -394,6 +434,42 @@ fn answer_questions(store: &mut Store, ws: &WorkspaceRecord, readiness: Readines
     }
     println!();
     print_open_questions(store, ws)
+}
+
+/// Asks one Question about Structure Drift. `None` means input ended;
+/// `Some(None)` means "later".
+fn answer_drift(
+    store: &mut Store,
+    ws: &WorkspaceRecord,
+    q: &DriftQuestionRecord,
+    d: &Drift,
+) -> Result<Option<Option<DriftOutcome>>> {
+    let adoptable = match &d.kind {
+        DriftKind::Renamed { to } => Some(to.as_str()),
+        _ => None,
+    };
+    let prompt = match adoptable {
+        Some(to) => format!(
+            "[a]dopt {to:?} as its name, [r]ecreate {:?}, [d]rop it from the Structure (the folder stays), [l]ater? ",
+            q.destination
+        ),
+        None => format!(
+            "[r]ecreate {:?}, [d]rop it from the Structure (the folder stays), [l]ater? ",
+            q.destination
+        ),
+    };
+    loop {
+        let Some(choice) = ask_line(&prompt)? else {
+            return Ok(None);
+        };
+        return Ok(Some(Some(match choice.to_lowercase().as_str() {
+            "a" if adoptable.is_some() => drift::adopt(store, ws, q)?,
+            "r" => drift::recreate(store, ws, q)?,
+            "d" => drift::remove(store, ws, q)?,
+            "l" => return Ok(Some(None)),
+            _ => continue,
+        })));
+    }
 }
 
 /// Asks one Question. `None` means input ended; `Some(None)` means "later".
@@ -513,14 +589,29 @@ fn run(
             }
         }
     }
-    if !plan.held.is_empty() {
-        println!("\nHeld (no single Destination clearly fits; they stay in place):");
-        for h in plan.held.iter().take(10) {
-            println!("  {}", h.item.name);
-        }
-        if plan.held.len() > 10 {
-            println!("  … and {} more", plan.held.len() - 10);
-        }
+    let unclear: Vec<&str> = plan
+        .held
+        .iter()
+        .filter(|h| h.reason == HoldReason::Unclear)
+        .map(|h| h.item.name.as_str())
+        .collect();
+    let drifted: Vec<&str> = plan
+        .held
+        .iter()
+        .filter(|h| h.reason == HoldReason::Drift)
+        .map(|h| h.item.name.as_str())
+        .collect();
+    print_names(
+        "Held (no single Destination clearly fits; they stay in place):",
+        &unclear,
+    );
+    print_names(
+        "Held (their Destination is in Structure Drift; they stay in place):",
+        &drifted,
+    );
+    if !plan.drifts.is_empty() {
+        println!();
+        print_drifts(&plan.drifts);
     }
     if dry_run || approved.is_empty() {
         println!("\nNothing moved.");
@@ -554,6 +645,19 @@ fn print_report(store: &Store, ws: &WorkspaceRecord, report: &RunReport) -> Resu
     }
     println!("Undo with `temari -w {w} undo --run {}`.", report.run_id);
     print_open_questions(store, ws)
+}
+
+fn print_names(heading: &str, names: &[&str]) {
+    if names.is_empty() {
+        return;
+    }
+    println!("\n{heading}");
+    for name in names.iter().take(10) {
+        println!("  {name}");
+    }
+    if names.len() > 10 {
+        println!("  … and {} more", names.len() - 10);
+    }
 }
 
 /// Opens the moves in `$EDITOR`; deleting a line drops that move.

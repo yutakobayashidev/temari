@@ -5,6 +5,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
+use crate::drift;
 use crate::identity::{FileId, Stamp, fingerprint};
 use crate::plan::PlannedMove;
 use crate::rename::rename_noreplace;
@@ -126,14 +127,19 @@ fn execute(
             report.stopped = true;
             break;
         }
-        if let Some(reason) = revalidate(store, ws, &rec)? {
-            store.set_move_state(rec.id, MoveState::Skipped, Some(reason))?;
-            report.skipped.push((rec.src, reason.to_string()));
+        let reason = match revalidate(store, ws, &rec)? {
+            Some(reason) => Some(reason.to_string()),
+            None => drift::blocked(store, ws, &rec.destination)?,
+        };
+        if let Some(reason) = reason {
+            store.set_move_state(rec.id, MoveState::Skipped, Some(&reason))?;
+            report.skipped.push((rec.src, reason));
             continue;
         }
         let src = ws.path.join(&rec.src);
         let dst = ws.path.join(&rec.dst);
         ensure_dirs(store, ws, run_id, &rec.dst)?;
+        drift::remember(store, ws, &rec.destination)?;
         store.mark_intended(rec.id, fingerprint(&src)?)?;
         match rename_noreplace(&src, &dst) {
             Ok(()) => {
@@ -284,11 +290,29 @@ pub fn undo_run(store: &Store, ws: &WorkspaceRecord, run: i64) -> Result<UndoRep
         undo_one(store, ws, m, &mut report)?;
     }
     for dir in store.run_dirs(run)? {
-        if fs::remove_dir(ws.path.join(&dir)).is_ok() {
+        if remove_run_dir(store, ws, &dir)? {
             report.removed_dirs += 1;
         }
     }
     Ok(report)
+}
+
+/// Removes a folder a Run created if it is empty, and reports whether it did.
+fn remove_run_dir(store: &Store, ws: &WorkspaceRecord, dir: &str) -> Result<bool> {
+    let path = ws.path.join(dir);
+    let here = fs::symlink_metadata(&path).ok().map(|x| FileId::of(&x));
+    if fs::remove_dir(&path).is_err() {
+        return Ok(false);
+    }
+    // Temari removed this Destination's folder, so it is not Drift.
+    if let Some(name) = here
+        .map(|id| store.destination_of_folder(ws.id, id))
+        .transpose()?
+        .flatten()
+    {
+        store.forget_destination_folder(ws.id, &name)?;
+    }
+    Ok(true)
 }
 
 /// Returns a single move, leaving the other moves of its Run in place, and
@@ -308,7 +332,7 @@ pub fn undo_move(store: &Store, ws: &WorkspaceRecord, id: i64) -> Result<UndoRep
     if report.returned == 1 {
         let parents: Vec<&Path> = Path::new(&m.dst).ancestors().skip(1).collect();
         for dir in store.run_dirs(m.run_id)? {
-            if parents.contains(&Path::new(&dir)) && fs::remove_dir(ws.path.join(&dir)).is_ok() {
+            if parents.contains(&Path::new(&dir)) && remove_run_dir(store, ws, &dir)? {
                 report.removed_dirs += 1;
             }
         }

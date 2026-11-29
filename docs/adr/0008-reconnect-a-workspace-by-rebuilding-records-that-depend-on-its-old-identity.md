@@ -18,7 +18,8 @@ ADR 0005 recognizes a Workspace by its file system identity and asks the user to
 - Moves recorded before the reconnection keep their content fingerprints, which still identify exact copies, but their device and inode numbers are no longer compared. An Item is a Moved-Back Item through such a move only if it is an exact copy of what was moved.
 - Runs recorded before the reconnection can be neither continued nor undone. Their moves still planned become Skipped Moves, neither a whole Run nor a single move of one can be undone, and the folders they created are not removed.
 - If the old folder still exists with its recorded identity, as after a copy, moves left intended by an interrupted Run are settled against it first, and each Exclusion is carried over to the entry of the same name directly in the new folder. Otherwise moves left intended are recorded as done but unconfirmed, so their fingerprints keep protecting the Items, and Exclusions are dropped.
-- Open Questions are closed. The next Run opens them again for Items that are still held.
+- Each remembered Destination folder is found by name in the new Library and its new identity is remembered. If no folder has the Destination's name there, its identity is lost: the Destination is in Structure Drift until the user answers, and Temari does not make a folder under the old name on its own.
+- Open Questions, including those about Structure Drift, are closed. The next Run opens them again for Items that are still held and Destinations still in Drift.
 
 When a path is not a Workspace, the error message suggests `temari reconnect` as well as `temari init`.
 

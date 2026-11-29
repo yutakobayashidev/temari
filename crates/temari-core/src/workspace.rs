@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::classify::ItemFacts;
 use crate::identity::{FileId, Stamp, fingerprint};
-use crate::store::{MoveState, Store, WorkspaceRecord};
+use crate::store::{MoveState, RebuiltRecords, Store, WorkspaceRecord};
 use crate::time::{self, now_secs};
 
 /// Name of the Library folder created inside each Workspace.
@@ -214,7 +214,32 @@ pub fn reconnect(store: &mut Store, r: Reconnection) -> Result<WorkspaceRecord> 
             folders.push(FileId::of(&meta));
         }
     }
-    store.reconnect(&r.ws, &r.path, r.id, &folders, &r.carried, now_secs())?;
+    // Destination folders are found by name in the new Library. One that is
+    // not there keeps a lost identity, so its Destination is in Structure
+    // Drift instead of getting a new folder under the old name.
+    let library = r.path.join(&r.ws.library);
+    let destination_folders: Vec<(String, Option<FileId>)> = store
+        .destination_folders(r.ws.id)?
+        .into_iter()
+        .map(|(name, _)| {
+            let id = fs::symlink_metadata(library.join(&name))
+                .ok()
+                .filter(|m| m.is_dir())
+                .map(|m| FileId::of(&m));
+            (name, id)
+        })
+        .collect();
+    store.reconnect(
+        &r.ws,
+        &r.path,
+        r.id,
+        &RebuiltRecords {
+            folders: &folders,
+            exclusions: &r.carried,
+            destination_folders: &destination_folders,
+        },
+        now_secs(),
+    )?;
     open(store, &r.path)
 }
 
@@ -236,7 +261,8 @@ fn carry_exclusions(store: &Store, ws: &WorkspaceRecord, path: &PathBuf) -> Resu
 }
 
 /// Lists Items directly under the Workspace. Pre-existing Folders, the
-/// Library, hidden entries, and symbolic links are left out.
+/// Library, Destination folders moved out of it, hidden entries, and
+/// symbolic links are left out.
 pub fn scan(store: &Store, ws: &WorkspaceRecord, readiness: Readiness) -> Result<Vec<ScannedItem>> {
     let now = now_secs();
     let mut items = Vec::new();
@@ -248,6 +274,11 @@ pub fn scan(store: &Store, ws: &WorkspaceRecord, readiness: Readiness) -> Result
         let stamp = Stamp::of(&meta);
         let baseline = store.baseline_kind(ws.id, file)?;
         if baseline == Some(true) {
+            continue;
+        }
+        // A Destination folder moved out of the Library is Structure Drift,
+        // not an Item to organize.
+        if store.destination_of_folder(ws.id, file)?.is_some() {
             continue;
         }
         let first_seen = store.first_seen(ws.id, file, now)?;
