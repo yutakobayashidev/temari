@@ -7,6 +7,7 @@ pub mod classify;
 pub mod identity;
 pub mod jev;
 pub mod plan;
+pub mod questions;
 pub mod run;
 pub mod store;
 pub mod structure;
