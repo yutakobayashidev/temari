@@ -9,8 +9,8 @@ use temari_core::catalog;
 use temari_core::classify::{Classifier, Thresholds, propose};
 use temari_core::jev::Jev;
 use temari_core::plan::{PlannedMove, make_plan};
-use temari_core::run::{apply, recover, undo_run};
-use temari_core::store::Store;
+use temari_core::run::{RunReport, apply, continue_run, recover, undo_move, undo_run};
+use temari_core::store::{MoveState, Store, WorkspaceRecord};
 use temari_core::structure::Structure;
 use temari_core::workspace::{self, Readiness, State};
 
@@ -50,11 +50,20 @@ enum Cmd {
         /// Treat every Item as eligible now, ignoring waiting time.
         #[arg(long)]
         now: bool,
-    },
-    /// Undo a Run (the latest by default).
-    Undo {
-        #[arg(long)]
+        /// Continue a Stopped Run instead of making a new Plan.
+        #[arg(long = "continue", conflicts_with_all = ["dry_run", "yes", "now"])]
+        continue_: bool,
+        /// The Stopped Run to continue (the latest by default).
+        #[arg(long, requires = "continue_")]
         run: Option<i64>,
+    },
+    /// Undo a Run (the latest by default), or a single move.
+    Undo {
+        #[arg(long, conflicts_with = "move_")]
+        run: Option<i64>,
+        /// Undo only this move; `status` lists move ids.
+        #[arg(long = "move")]
+        move_: Option<i64>,
     },
     /// Show the Workspace's Structure, Runs, and Items.
     Status,
@@ -125,11 +134,22 @@ fn real_main() -> Result<()> {
             store.set_structure(ws.id, &s)?;
             println!("Accepted {} Destinations.", s.destinations.len());
         }
-        Cmd::Run { dry_run, yes, now } => {
+        Cmd::Run {
+            dry_run,
+            yes,
+            now,
+            continue_,
+            run: run_id,
+        } => {
             let ws = workspace::open(&store, &cli.workspace)?;
             let recovered = recover(&store, &ws)?;
             if recovered > 0 {
                 println!("Settled {recovered} moves left by an interrupted Run.");
+            }
+            if continue_ {
+                let report = continue_run(&store, &ws, run_id, &stop_on_ctrl_c()?)?;
+                print_report(&ws, &report);
+                return Ok(());
             }
             let readiness = if now {
                 Readiness {
@@ -142,7 +162,20 @@ fn real_main() -> Result<()> {
             let jev = Jev::from_env()?;
             run(&store, &ws, &jev, readiness, dry_run, yes)?;
         }
-        Cmd::Undo { run } => {
+        Cmd::Undo {
+            move_: Some(id), ..
+        } => {
+            let ws = workspace::open(&store, &cli.workspace)?;
+            let r = undo_move(&store, &ws, id)?;
+            println!(
+                "Move {id}: returned {} Items, removed {} empty folders.",
+                r.returned, r.removed_dirs
+            );
+            for (item, why) in r.kept {
+                println!("  kept {item}: {why}");
+            }
+        }
+        Cmd::Undo { run, move_: None } => {
             let ws = workspace::open(&store, &cli.workspace)?;
             let id = match run {
                 Some(id) => id,
@@ -183,11 +216,26 @@ fn real_main() -> Result<()> {
             );
             for r in store.runs(ws.id)? {
                 let moves = store.moves_of_run(r.id)?;
-                let done = moves
-                    .iter()
-                    .filter(|m| m.state == temari_core::store::MoveState::Done)
-                    .count();
-                println!("Run {}: {} ({} moves in effect)", r.id, r.state, done);
+                let count = |st| moves.iter().filter(|m| m.state == st).count();
+                let left = count(MoveState::Planned);
+                if r.state == "stopped" && left > 0 {
+                    println!(
+                        "Run {}: stopped ({} moves in effect, {left} left; continue with `run --continue --run {}`)",
+                        r.id,
+                        count(MoveState::Done),
+                        r.id
+                    );
+                } else {
+                    println!(
+                        "Run {}: {} ({} moves in effect)",
+                        r.id,
+                        r.state,
+                        count(MoveState::Done)
+                    );
+                }
+                for m in moves.iter().filter(|m| m.state == MoveState::Done) {
+                    println!("  move {}: {} → {}", m.id, m.src, m.dst);
+                }
             }
         }
     }
@@ -196,7 +244,7 @@ fn real_main() -> Result<()> {
 
 fn run(
     store: &Store,
-    ws: &temari_core::store::WorkspaceRecord,
+    ws: &WorkspaceRecord,
     classifier: &dyn Classifier,
     readiness: Readiness,
     dry_run: bool,
@@ -258,27 +306,34 @@ fn run(
         println!("\nNothing moved.");
         return Ok(());
     }
-    // Ctrl-C during the moves stops before the next move (a Stopped Run).
+    let stop = stop_on_ctrl_c()?;
+    println!("\nMoving {} Items.", approved.len());
+    let report = apply(store, ws, &approved, &stop)?;
+    print_report(ws, &report);
+    Ok(())
+}
+
+/// Ctrl-C during the moves stops before the next move (a Stopped Run).
+fn stop_on_ctrl_c() -> Result<impl Fn() -> bool> {
     static STOP: AtomicBool = AtomicBool::new(false);
     ctrlc::set_handler(|| STOP.store(true, Ordering::SeqCst))?;
-    println!(
-        "\nMoving {} Items. Press Ctrl-C to stop after the current move.",
-        approved.len()
-    );
-    let report = apply(store, ws, &approved, &STOP)?;
-    if report.stopped {
-        println!("Stopped. Moves so far are recorded; undo them with the command below.");
-    }
+    println!("Press Ctrl-C to stop after the current move.");
+    Ok(|| STOP.load(Ordering::SeqCst))
+}
+
+fn print_report(ws: &WorkspaceRecord, report: &RunReport) {
     println!("\nRun {}: moved {} Items.", report.run_id, report.done);
     for (item, why) in &report.skipped {
         println!("  skipped {item}: {why}");
     }
-    println!(
-        "Undo with `temari -w {} undo --run {}`.",
-        shell(&ws.path),
-        report.run_id
-    );
-    Ok(())
+    let w = shell(&ws.path);
+    if report.stopped {
+        println!(
+            "Stopped. Continue with `temari -w {w} run --continue --run {}`.",
+            report.run_id
+        );
+    }
+    println!("Undo with `temari -w {w} undo --run {}`.", report.run_id);
 }
 
 /// Opens the moves in `$EDITOR`; deleting a line drops that move.
