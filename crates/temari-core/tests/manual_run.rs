@@ -276,6 +276,46 @@ fn items_changed_while_a_run_was_stopped_become_skipped_moves() {
 }
 
 #[test]
+fn items_excluded_while_a_run_was_stopped_become_skipped_moves() {
+    let mut fx = fixture(&["a.pdf", "b.pdf"]);
+    let ws = workspace::hand_over(&mut fx.store, &fx.root).unwrap();
+    fx.store.set_structure(ws.id, &structure()).unwrap();
+    let plan = make_plan(&fx.store, &ws, &ByExtension, Thresholds::MANUAL, NOW).unwrap();
+    let first = apply(&fx.store, &ws, &plan.moves, &stop_after(1)).unwrap();
+    assert_eq!(first.done, 1);
+    let left = fx
+        .store
+        .moves_of_run(first.run_id)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.state == MoveState::Planned)
+        .unwrap();
+
+    assert!(workspace::exclude(&fx.store, &ws, &left.src).unwrap());
+    let second = continue_run(&fx.store, &ws, Some(first.run_id), &|| false).unwrap();
+    assert_eq!(second.done, 0);
+    assert_eq!(second.skipped.len(), 1);
+    assert_eq!(second.skipped[0].0, left.src);
+    assert!(
+        exists(&fx.root, &left.src),
+        "an excluded Item stays in place"
+    );
+    assert!(!exists(&fx.root, &left.dst));
+    let skipped = fx
+        .store
+        .moves_of_run(first.run_id)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id == left.id)
+        .unwrap();
+    assert_eq!(skipped.state, MoveState::Skipped);
+    assert_eq!(
+        skipped.reason.as_deref(),
+        Some("the Item was excluded after approval")
+    );
+}
+
+#[test]
 fn undoing_one_move_leaves_the_rest_of_its_run() {
     let mut fx = fixture(&["invoice.pdf", "scan.pdf", "trip.jpg"]);
     let ws = workspace::hand_over(&mut fx.store, &fx.root).unwrap();

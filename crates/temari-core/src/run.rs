@@ -115,7 +115,7 @@ fn execute(
             report.stopped = true;
             break;
         }
-        if let Some(reason) = revalidate(&ws.path, &rec) {
+        if let Some(reason) = revalidate(store, ws, &rec)? {
             store.set_move_state(rec.id, MoveState::Skipped, Some(reason))?;
             report.skipped.push((rec.src, reason.to_string()));
             continue;
@@ -146,7 +146,16 @@ fn execute(
 }
 
 /// Why a move must not happen now, if it must not (ADR 0002).
-fn revalidate(root: &Path, m: &MoveRecord) -> Option<&'static str> {
+fn revalidate(store: &Store, ws: &WorkspaceRecord, m: &MoveRecord) -> Result<Option<&'static str>> {
+    // A Stopped Run can be continued long after approval, so the user may
+    // have excluded the Item in the meantime.
+    if store.is_excluded(ws.id, m.file)? {
+        return Ok(Some("the Item was excluded after approval"));
+    }
+    Ok(check_disk(&ws.path, m))
+}
+
+fn check_disk(root: &Path, m: &MoveRecord) -> Option<&'static str> {
     let Ok(meta) = fs::symlink_metadata(root.join(&m.src)) else {
         return Some("the Item is no longer where it was");
     };

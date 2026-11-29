@@ -28,7 +28,7 @@ Held Items stay in place and are classified again on every Run, so a Destination
 
 Folders that were already in the Workspace at handover are never touched. New files wait until they have been seen for a day and unchanged for ten minutes; `run --now` skips the wait. Organized Items go to `Temari Library/` inside the Workspace. Records live in `$XDG_STATE_HOME/temari` on Linux and `~/Library/Application Support/temari` on macOS, or in `$TEMARI_STATE_DIR`.
 
-Pressing Ctrl-C during the moves stops before the next move and leaves a Stopped Run. `run --continue` performs its remaining moves; an Item that changed in the meantime becomes a Skipped Move.
+Pressing Ctrl-C during the moves stops before the next move and leaves a Stopped Run. `run --continue` performs its remaining moves; an Item that changed or was excluded in the meantime becomes a Skipped Move.
 
 Not built yet: answering Questions about Held Items, renaming or removing Destinations, Automatic Organization, and Content Reading.
 
