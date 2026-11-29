@@ -27,7 +27,7 @@ The set of Destinations, with their descriptions, that the user has accepted for
 _Avoid_: Folder tree, layout
 
 **Structure Proposal**:
-A draft set of Destinations with descriptions, made from representative Items, that the user edits and then accepts as the Structure.
+A draft set of Destinations with descriptions, chosen from Temari's catalog of general Destinations to fit representative Items, that the user edits and then accepts as the Structure.
 _Avoid_: Suggested folders, theme draft
 
 **Pre-existing Folder**:

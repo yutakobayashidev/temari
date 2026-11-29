@@ -45,3 +45,14 @@ Cost: a median of 3,245 input tokens and 176 ms per file, with a 90th percentile
 - Whether automatic Runs, which have no Plan approval, should use stricter thresholds than manual Runs.
 - Whether Temari should help users write descriptions, for example by suggesting file patterns seen among held Items.
 - How much Content Reading reduces the held share without adding unsafe moves.
+
+## Follow-up: proposing a Structure from a catalog
+
+To test drafting without a generative model, Jev chose, for each of the same 203 files, one entry from a 42-entry catalog of general Destinations, together with a separate question on whether the name settles the kind of file. Median cost was 2,179 input tokens and 170 ms per file.
+
+- 131 files got a confident choice. 17 catalog entries received three or more of them and were proposed.
+- Most proposed entries were coherent with the hand labels: every file under two paperwork entries matched, as did all 12 under logos with the hand-labeled design Destination.
+- Fine entries split what the hand Structure kept together: code, data, archives, and CTF files became four Destinations, and one kind of paperwork spread over three entries.
+- Classifying against the 17 proposed entries, approximated by renormalizing the recorded probabilities over them, made 3 wrong-Destination moves and moved 10 unsettled files at thresholds of 0.9 and 0.8. The hand-written 10 coarse Destinations made no wrong-Destination moves at comparable thresholds.
+
+A catalog can replace generative drafting, but its entries should be coarse; ADR 0007 records this.

@@ -11,3 +11,6 @@
 *.key
 *.p12
 *.pem
+
+# Third-party papers collected for literature notes
+/docs/surveyor/incoming/

@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted. The drafting part is superseded by ADR 0007; the classification part still holds.
 
 ## Context
 
