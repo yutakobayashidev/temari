@@ -102,9 +102,19 @@ pub fn detect(store: &Store, ws: &WorkspaceRecord) -> Result<Vec<Drift>> {
 }
 
 /// Detects Structure Drift, opens a Question for each drifted Destination
-/// that has none open, and closes Questions whose Drift is gone.
+/// that has none open, and closes Questions whose Drift is gone. Drift
+/// withdraws the permission for Automatic Organization until a manual Run
+/// finishes after it is gone (ADR 0002).
 pub fn sync(store: &Store, ws: &WorkspaceRecord) -> Result<Vec<Drift>> {
     let drifts = detect(store, ws)?;
+    if !drifts.is_empty() {
+        let names: Vec<&str> = drifts.iter().map(|d| d.destination.as_str()).collect();
+        store.withdraw_automatic(
+            ws.id,
+            &format!("Structure Drift in {}", names.join(", ")),
+            true,
+        )?;
+    }
     let now = now_secs();
     for d in &drifts {
         store.open_drift_question(ws.id, &d.destination, now)?;

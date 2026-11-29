@@ -24,6 +24,9 @@ temari -w ~/Downloads exclude taxes.pdf      # never organize this Item, even af
 temari -w ~/Downloads include taxes.pdf      # remove that Exclusion
 temari -w ~/Downloads structure add --name メモ --description "テキストのメモ"
 temari reconnect /mnt/backup/Downloads --from ~/Downloads  # after copying or moving to another disk
+temari -w ~/Downloads auto enable            # let automatic Runs organize it (after a manual Run)
+temari -w ~/Downloads auto disable
+temari run --auto --all                      # what the hourly schedule runs
 ```
 
 Held Items stay in place and are classified again on every Run, so a Destination added with `structure add` is offered to them on the next Run. Destinations can be added; they are renamed or removed only by answering a Structure Drift Question.
@@ -38,7 +41,26 @@ Pressing Ctrl-C during the moves stops before the next move and leaves a Stopped
 
 Temari recognizes a Workspace by its file system identity, so it follows a Workspace renamed or moved on the same disk. A copy, or a move to another disk, needs `reconnect`. It keeps the Structure and the history of Runs, treats every folder then in the Workspace as a Pre-existing Folder, finds each Destination folder by its name in the Library, makes loose files wait again, and makes earlier Runs impossible to undo or continue ([ADR 0008](docs/adr/0008-reconnect-a-workspace-by-rebuilding-records-that-depend-on-its-old-identity.md)).
 
-Not built yet: renaming or removing Destinations directly, Automatic Organization, and Content Reading.
+Automatic Organization is a separate permission per Workspace ([ADR 0002](docs/adr/0002-approve-plans-for-manual-runs-and-permit-automatic-organization-separately.md)). `auto enable` refuses, with the reason, until a manual Run has finished and while Structure Drift is unresolved. Structure Drift, and renaming or removing a Destination, withdraws the permission until another manual Run finishes. `run --auto --all` makes a Plan for every Workspace whose permission is granted, with stricter thresholds than a manual Run, and applies it without asking; its Runs are recorded and undone like manual ones. A Workspace whose Run lock is held by another Run is skipped. After an automatic Run that opens new Questions, Temari runs the command in `TEMARI_NOTIFY_COMMAND` once through `sh`, with a title and a message appended as two arguments; a failing command is logged and does not fail the Run, and without a command the message is only logged. `status` shows whether Automatic Organization is on and, if not, why.
+
+Not built yet: renaming or removing Destinations directly, and Content Reading.
+
+## Home Manager
+
+The flake's `homeManagerModules.default` schedules `temari run --auto --all` with a systemd user timer on Linux and a launchd agent on macOS ([ADR 0009](docs/adr/0009-run-automatic-organization-from-one-scheduled-command-and-notify-through-a-command.md)). It declares no Workspaces; grant the permission with `auto enable`.
+
+```nix
+{
+  imports = [ temari.homeManagerModules.default ];
+  services.temari = {
+    enable = true;
+    frequency = "hourly";                  # systemd.time(7) on Linux; hourly, daily, … on macOS
+    jevKeyFile = "/run/agenix/jev-api-key"; # read at run time, never copied into the store
+    # notifyCommand defaults to notify-send on Linux and terminal-notifier on macOS;
+    # set it to your own script on a headless machine, or to null to only log.
+  };
+}
+```
 
 ## Development
 
