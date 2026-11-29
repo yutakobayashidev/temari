@@ -23,6 +23,8 @@
           pkgs = import nixpkgs {
             inherit system;
             overlays = [ self.overlays.default ];
+            # The license is still to be decided, so the package is marked unfree.
+            config.allowUnfreePredicate = pkg: nixpkgs.lib.getName pkg == "temari";
           };
         in
         {
@@ -30,6 +32,9 @@
           default = pkgs.temari;
         }
       );
+
+      # Building the package also runs the workspace tests.
+      checks = forAllSystems (system: { inherit (self.packages.${system}) temari; });
 
       devShells = forAllSystems (
         system:
