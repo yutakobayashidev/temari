@@ -5,7 +5,6 @@
 //! their own, so they can be undone like any other Run (ADR 0002, ADR 0003).
 
 use std::collections::HashSet;
-use std::sync::atomic::AtomicBool;
 
 use anyhow::{Result, bail};
 
@@ -136,7 +135,7 @@ fn move_and_answer(
         destination: destination.to_string(),
         dst: dst.clone(),
     };
-    let report = apply_as(store, ws, &[planned], &AtomicBool::new(false), RUN_KIND)?;
+    let report = apply_as(store, ws, &[planned], &|| false, RUN_KIND)?;
     if report.done == 1 {
         store.answer_question(
             q.id,

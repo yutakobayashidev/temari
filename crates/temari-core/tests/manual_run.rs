@@ -1,12 +1,12 @@
+use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
 use temari_core::classify::{Classifier, ItemFacts, Judgement, Thresholds};
 use temari_core::plan::make_plan;
-use temari_core::run::{apply, undo_run};
-use temari_core::store::Store;
+use temari_core::run::{apply, continue_run, undo_move, undo_run};
+use temari_core::store::{MoveState, Store};
 use temari_core::structure::{Destination, Structure};
 use temari_core::workspace::{self, LIBRARY, Readiness, State};
 
@@ -97,7 +97,7 @@ fn manual_run_moves_settled_items_holds_the_rest_and_undoes() {
         ["書類", "写真"]
     );
 
-    let report = apply(&fx.store, &ws, &plan.moves, &AtomicBool::new(false)).unwrap();
+    let report = apply(&fx.store, &ws, &plan.moves, &|| false).unwrap();
     assert_eq!(report.done, 2);
     assert!(exists(&fx.root, &format!("{LIBRARY}/書類/invoice.pdf")));
     assert!(exists(&fx.root, &format!("{LIBRARY}/写真/trip.jpg")));
@@ -124,7 +124,7 @@ fn changed_items_become_skipped_moves() {
     let plan = make_plan(&fx.store, &ws, &ByExtension, Thresholds::MANUAL, NOW).unwrap();
 
     fs::write(fx.root.join("invoice.pdf"), "edited after approval, longer").unwrap();
-    let report = apply(&fx.store, &ws, &plan.moves, &AtomicBool::new(false)).unwrap();
+    let report = apply(&fx.store, &ws, &plan.moves, &|| false).unwrap();
     assert_eq!(report.done, 0);
     assert_eq!(report.skipped.len(), 1);
     assert!(exists(&fx.root, "invoice.pdf"));
@@ -136,7 +136,7 @@ fn a_stop_request_leaves_a_stopped_run() {
     let ws = workspace::hand_over(&mut fx.store, &fx.root).unwrap();
     fx.store.set_structure(ws.id, &structure()).unwrap();
     let plan = make_plan(&fx.store, &ws, &ByExtension, Thresholds::MANUAL, NOW).unwrap();
-    let report = apply(&fx.store, &ws, &plan.moves, &AtomicBool::new(true)).unwrap();
+    let report = apply(&fx.store, &ws, &plan.moves, &|| true).unwrap();
     assert!(report.stopped);
     assert_eq!(report.done, 0);
     assert_eq!(fx.store.runs(ws.id).unwrap()[0].state, "stopped");
@@ -148,7 +148,7 @@ fn items_returned_by_the_user_are_not_moved_again() {
     let ws = workspace::hand_over(&mut fx.store, &fx.root).unwrap();
     fx.store.set_structure(ws.id, &structure()).unwrap();
     let plan = make_plan(&fx.store, &ws, &ByExtension, Thresholds::MANUAL, NOW).unwrap();
-    apply(&fx.store, &ws, &plan.moves, &AtomicBool::new(false)).unwrap();
+    apply(&fx.store, &ws, &plan.moves, &|| false).unwrap();
 
     // The user moves one back, and returns an exact copy of the other.
     let lib = fx.root.join(LIBRARY).join("書類");
@@ -191,4 +191,177 @@ fn a_moved_workspace_is_followed() {
     let again = workspace::open(&fx.store, &moved).unwrap();
     assert_eq!(again.id, ws.id);
     assert_eq!(again.path, moved.canonicalize().unwrap());
+}
+
+/// Allows `k` moves, then asks the Run to stop before the next one.
+fn stop_after(k: usize) -> impl Fn() -> bool {
+    let asked = Cell::new(0);
+    move || {
+        asked.set(asked.get() + 1);
+        asked.get() > k
+    }
+}
+
+#[test]
+fn continuing_a_stopped_run_performs_only_the_remaining_moves() {
+    let names = ["a.pdf", "b.pdf", "c.jpg", "d.jpg", "e.pdf"];
+    let mut fx = fixture(&names);
+    let ws = workspace::hand_over(&mut fx.store, &fx.root).unwrap();
+    fx.store.set_structure(ws.id, &structure()).unwrap();
+    let plan = make_plan(&fx.store, &ws, &ByExtension, Thresholds::MANUAL, NOW).unwrap();
+    assert_eq!(plan.moves.len(), 5);
+
+    let first = apply(&fx.store, &ws, &plan.moves, &stop_after(2)).unwrap();
+    assert!(first.stopped);
+    assert_eq!(first.done, 2);
+    let moves = fx.store.moves_of_run(first.run_id).unwrap();
+    assert_eq!(moves.len(), 5, "every approved move is recorded up front");
+    let planned = moves
+        .iter()
+        .filter(|m| m.state == MoveState::Planned)
+        .count();
+    assert_eq!(planned, 3);
+    let loose = names.iter().filter(|n| exists(&fx.root, n)).count();
+    assert_eq!(loose, 3);
+
+    let second = continue_run(&fx.store, &ws, None, &|| false).unwrap();
+    assert_eq!(second.run_id, first.run_id);
+    assert!(!second.stopped);
+    assert_eq!(second.done, 3, "only the n - k remaining moves run");
+    assert!(second.skipped.is_empty());
+    assert!(names.iter().all(|n| !exists(&fx.root, n)));
+    let moves = fx.store.moves_of_run(first.run_id).unwrap();
+    assert!(moves.iter().all(|m| m.state == MoveState::Done));
+    assert_eq!(fx.store.runs(ws.id).unwrap()[0].state, "finished");
+    assert!(
+        continue_run(&fx.store, &ws, None, &|| false).is_err(),
+        "a finished Run has nothing to continue"
+    );
+}
+
+#[test]
+fn items_changed_while_a_run_was_stopped_become_skipped_moves() {
+    let mut fx = fixture(&["a.pdf", "b.pdf", "c.pdf"]);
+    let ws = workspace::hand_over(&mut fx.store, &fx.root).unwrap();
+    fx.store.set_structure(ws.id, &structure()).unwrap();
+    let plan = make_plan(&fx.store, &ws, &ByExtension, Thresholds::MANUAL, NOW).unwrap();
+    let first = apply(&fx.store, &ws, &plan.moves, &stop_after(1)).unwrap();
+    assert_eq!(first.done, 1);
+    let left: Vec<String> = fx
+        .store
+        .moves_of_run(first.run_id)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.state == MoveState::Planned)
+        .map(|m| m.src)
+        .collect();
+    assert_eq!(left.len(), 2);
+
+    fs::write(fx.root.join(&left[0]), "edited while the Run was stopped").unwrap();
+    let second = continue_run(&fx.store, &ws, Some(first.run_id), &|| false).unwrap();
+    assert_eq!(second.done, 1);
+    assert_eq!(second.skipped.len(), 1);
+    assert_eq!(second.skipped[0].0, left[0]);
+    assert!(exists(&fx.root, &left[0]), "a changed Item stays in place");
+    assert!(!exists(&fx.root, &left[1]));
+    let skipped = fx
+        .store
+        .moves_of_run(first.run_id)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.src == left[0])
+        .unwrap();
+    assert_eq!(skipped.state, MoveState::Skipped);
+    assert!(skipped.reason.is_some());
+}
+
+#[test]
+fn items_excluded_while_a_run_was_stopped_become_skipped_moves() {
+    let mut fx = fixture(&["a.pdf", "b.pdf"]);
+    let ws = workspace::hand_over(&mut fx.store, &fx.root).unwrap();
+    fx.store.set_structure(ws.id, &structure()).unwrap();
+    let plan = make_plan(&fx.store, &ws, &ByExtension, Thresholds::MANUAL, NOW).unwrap();
+    let first = apply(&fx.store, &ws, &plan.moves, &stop_after(1)).unwrap();
+    assert_eq!(first.done, 1);
+    let left = fx
+        .store
+        .moves_of_run(first.run_id)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.state == MoveState::Planned)
+        .unwrap();
+
+    assert!(workspace::exclude(&fx.store, &ws, &left.src).unwrap());
+    let second = continue_run(&fx.store, &ws, Some(first.run_id), &|| false).unwrap();
+    assert_eq!(second.done, 0);
+    assert_eq!(second.skipped.len(), 1);
+    assert_eq!(second.skipped[0].0, left.src);
+    assert!(
+        exists(&fx.root, &left.src),
+        "an excluded Item stays in place"
+    );
+    assert!(!exists(&fx.root, &left.dst));
+    let skipped = fx
+        .store
+        .moves_of_run(first.run_id)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id == left.id)
+        .unwrap();
+    assert_eq!(skipped.state, MoveState::Skipped);
+    assert_eq!(
+        skipped.reason.as_deref(),
+        Some("the Item was excluded after approval")
+    );
+}
+
+#[test]
+fn undoing_one_move_leaves_the_rest_of_its_run() {
+    let mut fx = fixture(&["invoice.pdf", "scan.pdf", "trip.jpg"]);
+    let ws = workspace::hand_over(&mut fx.store, &fx.root).unwrap();
+    fx.store.set_structure(ws.id, &structure()).unwrap();
+    let plan = make_plan(&fx.store, &ws, &ByExtension, Thresholds::MANUAL, NOW).unwrap();
+    let report = apply(&fx.store, &ws, &plan.moves, &|| false).unwrap();
+    assert_eq!(report.done, 3);
+    let moves = fx.store.moves_of_run(report.run_id).unwrap();
+    let id_of = |src: &str| moves.iter().find(|m| m.src == src).unwrap().id;
+
+    let undo = undo_move(&fx.store, &ws, id_of("invoice.pdf")).unwrap();
+    assert_eq!(undo.returned, 1);
+    assert_eq!(undo.removed_dirs, 0, "書類 still holds scan.pdf");
+    assert!(exists(&fx.root, "invoice.pdf"));
+    assert!(exists(&fx.root, &format!("{LIBRARY}/書類/scan.pdf")));
+    assert!(exists(&fx.root, &format!("{LIBRARY}/写真/trip.jpg")));
+
+    let undo = undo_move(&fx.store, &ws, id_of("trip.jpg")).unwrap();
+    assert_eq!(undo.returned, 1);
+    assert_eq!(undo.removed_dirs, 1, "the emptied 写真 is removed");
+    assert!(!exists(&fx.root, &format!("{LIBRARY}/写真")));
+    assert!(exists(&fx.root, &format!("{LIBRARY}/書類/scan.pdf")));
+
+    assert!(
+        undo_move(&fx.store, &ws, id_of("trip.jpg")).is_err(),
+        "an undone move cannot be undone again"
+    );
+    let states: Vec<_> = fx
+        .store
+        .moves_of_run(report.run_id)
+        .unwrap()
+        .into_iter()
+        .map(|m| (m.src, m.state))
+        .collect();
+    assert!(states.contains(&("scan.pdf".into(), MoveState::Done)));
+}
+
+#[test]
+fn undoing_a_stopped_run_drops_its_remaining_moves() {
+    let mut fx = fixture(&["a.pdf", "b.pdf"]);
+    let ws = workspace::hand_over(&mut fx.store, &fx.root).unwrap();
+    fx.store.set_structure(ws.id, &structure()).unwrap();
+    let plan = make_plan(&fx.store, &ws, &ByExtension, Thresholds::MANUAL, NOW).unwrap();
+    let first = apply(&fx.store, &ws, &plan.moves, &stop_after(1)).unwrap();
+    let undo = undo_run(&fx.store, &ws, first.run_id).unwrap();
+    assert_eq!(undo.returned, 1);
+    assert!(exists(&fx.root, "a.pdf") && exists(&fx.root, "b.pdf"));
+    assert!(continue_run(&fx.store, &ws, Some(first.run_id), &|| false).is_err());
 }
