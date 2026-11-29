@@ -139,9 +139,18 @@ pub struct Reconnection {
     carried: Vec<FileId>,
 }
 
-/// Finds the Workspace last recorded at `from` and checks that `path` can take
+/// Finds the Workspace recorded at `from` and checks that `path` can take
 /// over its records. Nothing changes until [`reconnect`] is called.
-pub fn prepare_reconnect(store: &Store, path: &Path, from: &Path) -> Result<Reconnection> {
+///
+/// When more than one Workspace was recorded at `from`, `candidate` picks one
+/// by its number among them, counted from 1 in the order they were handed
+/// over. Without it, the call fails and lists the candidates (ADR 0008).
+pub fn prepare_reconnect(
+    store: &Store,
+    path: &Path,
+    from: &Path,
+    candidate: Option<usize>,
+) -> Result<Reconnection> {
     let path = path
         .canonicalize()
         .with_context(|| format!("cannot open {}", path.display()))?;
@@ -161,12 +170,7 @@ pub fn prepare_reconnect(store: &Store, path: &Path, from: &Path) -> Result<Reco
         .canonicalize()
         .or_else(|_| std::path::absolute(from))
         .with_context(|| format!("cannot resolve {}", from.display()))?;
-    let ws = store.workspace_by_path(&from)?.with_context(|| {
-        format!(
-            "no Workspace was recorded at {}; give the path the Workspace had before it was copied or moved",
-            from.display()
-        )
-    })?;
+    let ws = choose_recorded(store, &from, candidate)?;
     let old_folder_remains = fs::metadata(&ws.path)
         .map(|m| FileId::of(&m) == ws.id_on_disk)
         .unwrap_or(false);
@@ -195,6 +199,82 @@ pub fn prepare_reconnect(store: &Store, path: &Path, from: &Path) -> Result<Reco
         id,
         carried,
     })
+}
+
+/// Picks the Workspace recorded at `from`: the only one, or the `candidate`-th
+/// when there are several.
+fn choose_recorded(
+    store: &Store,
+    from: &Path,
+    candidate: Option<usize>,
+) -> Result<WorkspaceRecord> {
+    let mut recorded = store.workspaces_by_path(from)?;
+    if recorded.is_empty() {
+        bail!(
+            "no Workspace was recorded at {}; give the path the Workspace had before it was copied or moved",
+            from.display()
+        );
+    }
+    let n = recorded.len();
+    match candidate {
+        Some(k) if (1..=n).contains(&k) => Ok(recorded.swap_remove(k - 1)),
+        None if n == 1 => Ok(recorded.swap_remove(0)),
+        _ => {
+            let mut msg = if n == 1 {
+                format!("only one Workspace was recorded at {}:", from.display())
+            } else if candidate.is_some() {
+                format!(
+                    "{n} Workspaces were recorded at {}; choose one of them by its number with --candidate:",
+                    from.display()
+                )
+            } else {
+                format!(
+                    "{n} Workspaces were recorded at {}; choose the one to reconnect with --candidate <number>:",
+                    from.display()
+                )
+            };
+            for (k, ws) in recorded.iter().enumerate() {
+                msg.push_str(&format!(
+                    "\n  {}. {}",
+                    k + 1,
+                    describe_candidate(store, ws)?
+                ));
+            }
+            bail!(msg)
+        }
+    }
+}
+
+/// What tells one candidate from another: when it was handed over, its Runs,
+/// and whether the folder now at its recorded path is still this Workspace.
+fn describe_candidate(store: &Store, ws: &WorkspaceRecord) -> Result<String> {
+    let runs = store.runs(ws.id)?;
+    let mut s = format!("handed over {}, ", time::date_time(ws.handed_over_at));
+    match runs.last() {
+        None => s.push_str("no Runs"),
+        Some(last) => s.push_str(&format!(
+            "{} Run{}, last on {}",
+            runs.len(),
+            if runs.len() == 1 { "" } else { "s" },
+            time::date_time(last.started_at)
+        )),
+    }
+    let structure = store.structure(ws.id)?;
+    if !structure.destinations.is_empty() {
+        let names: Vec<&str> = structure
+            .destinations
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect();
+        s.push_str(&format!(", Destinations: {}", names.join(", ")));
+    }
+    let here = fs::metadata(&ws.path)
+        .map(|m| FileId::of(&m) == ws.id_on_disk)
+        .unwrap_or(false);
+    if here {
+        s.push_str("; the folder at this path now is this Workspace");
+    }
+    Ok(s)
 }
 
 /// Attaches the Workspace's records to the new folder (ADR 0008). Structure,

@@ -27,14 +27,30 @@ pub fn date(secs: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// Formats seconds since the epoch as a UTC date and time, `YYYY-MM-DD HH:MM UTC`.
+pub fn date_time(secs: i64) -> String {
+    let t = secs.rem_euclid(86_400);
+    format!("{} {:02}:{:02} UTC", date(secs), t / 3_600, t % 3_600 / 60)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::date;
+    use super::{date, date_time};
 
     #[test]
     fn formats_dates() {
         assert_eq!(date(0), "1970-01-01");
         assert_eq!(date(951_782_400), "2000-02-29");
         assert_eq!(date(1_795_824_000), "2026-11-28");
+    }
+
+    #[test]
+    fn formats_date_times() {
+        assert_eq!(date_time(0), "1970-01-01 00:00 UTC");
+        assert_eq!(
+            date_time(1_795_824_000 + 13 * 3_600 + 5 * 60 + 59),
+            "2026-11-28 13:05 UTC"
+        );
+        assert_eq!(date_time(-60), "1969-12-31 23:59 UTC");
     }
 }

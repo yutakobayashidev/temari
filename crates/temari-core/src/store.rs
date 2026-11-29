@@ -341,16 +341,17 @@ impl Store {
             .optional()?)
     }
 
-    /// The Workspace last recorded at `path`.
-    pub fn workspace_by_path(&self, path: &Path) -> Result<Option<WorkspaceRecord>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT id, path, dev, ino, library, handed_over_at FROM workspaces WHERE path = ?1",
-                params![path.to_string_lossy()],
-                ws_row,
-            )
-            .optional()?)
+    /// Every Workspace recorded at `path`, in the order they were handed over.
+    /// A path has more than one when a Workspace moved away without being
+    /// opened and another folder was handed over at its old path.
+    pub fn workspaces_by_path(&self, path: &Path) -> Result<Vec<WorkspaceRecord>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, path, dev, ino, library, handed_over_at FROM workspaces WHERE path = ?1 ORDER BY id",
+        )?;
+        let rows = st
+            .query_map(params![path.to_string_lossy()], ws_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// Records the Workspace's current path after it was moved or renamed.
