@@ -316,6 +316,44 @@ fn proposals_count_items_their_contents_settle_only_with_consent() {
 }
 
 #[test]
+fn split_proposal_and_plan_do_not_open_or_send_excluded_files() {
+    let mut fx = Fixture::new();
+    workspace::set_content_reading(&fx.store, &fx.ws, true).unwrap();
+    let loose = fx.ws.path.join("receipt.txt");
+    let excluded = fx.money.join("excluded.txt");
+    fs::write(&loose, "レシート").unwrap();
+    assert!(workspace::exclude(&fx.store, &fx.ws, "receipt.txt").unwrap());
+    fs::rename(loose, &excluded).unwrap();
+
+    #[cfg(target_os = "linux")]
+    let mut watch = OpenWatch::new(&excluded);
+    let classifier = Recording::default();
+    let candidates = [Subdivision::new(RECEIPTS, "レシート")];
+    // The unexcluded receipt qualifies. Require two to detect counting the excluded one.
+    let proposal = split::propose(&fx.store, &fx.ws, &classifier, MONEY, &candidates, 2).unwrap();
+    #[cfg(target_os = "linux")]
+    assert!(
+        !watch.saw_open(),
+        "the split proposal opened an excluded file"
+    );
+    assert!(proposal.subdivisions.is_empty());
+    let excerpts = classifier.asked_with_excerpt();
+    assert!(excerpts.iter().any(|name| name == "doc_a.txt"));
+    assert!(!excerpts.iter().any(|name| name == "excluded.txt"));
+
+    fx.accept();
+    let classifier = Recording::default();
+    let plan = split::make_plan(&fx.store, &fx.ws, &classifier, MONEY).unwrap();
+    #[cfg(target_os = "linux")]
+    assert!(!watch.saw_open(), "the split Plan opened an excluded file");
+    assert_eq!(
+        classifier.asked_with_excerpt(),
+        ["doc_a.txt", "note.txt", "scan0001.txt"]
+    );
+    assert!(staying(&plan).contains(&"excluded.txt"));
+}
+
+#[test]
 fn proposals_refuse_a_replaced_destination_before_contacting_the_classifier() {
     for link in [false, true] {
         let fx = Fixture::new();

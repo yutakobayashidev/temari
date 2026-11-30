@@ -6,8 +6,9 @@
 //! clearly fit. Accepting Subdivisions only changes the Structure; Items
 //! already in the Destination move only through a Plan the user approves
 //! Move Group by Move Group, and automatic Runs never move them.
-//! In a Workspace that allows Content Reading, Items whose names settle no
-//! Subdivision are judged again with an excerpt, as in a manual Run (ADR 0010).
+//! In a Workspace that allows Content Reading, files without an Exclusion
+//! whose names settle no Subdivision are judged again with an excerpt, as in
+//! a manual Run (ADR 0010).
 
 use std::collections::HashSet;
 use std::ffi::CString;
@@ -242,6 +243,7 @@ fn judge(
         if FileId::of(&folder.metadata()?) != scanned_id {
             bail!("the folder of {destination:?} changed while classifying Items");
         }
+        let excluded: HashSet<_> = store.exclusions(ws.id)?.into_iter().collect();
         read_contents(
             classifier,
             items,
@@ -249,7 +251,7 @@ fn judge(
             choices,
             settles,
             |item, extension| {
-                if item.stamp.size > content::MAX_FILE_BYTES {
+                if excluded.contains(&item.file) || item.stamp.size > content::MAX_FILE_BYTES {
                     return None;
                 }
                 content::excerpt_with(extension, || {
