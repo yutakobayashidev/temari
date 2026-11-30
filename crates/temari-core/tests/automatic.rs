@@ -315,3 +315,56 @@ fn accepting_a_structure_without_an_existing_destination_withdraws_the_permissio
         Permission::Off(Off::ManualRunNeeded(_))
     ));
 }
+
+#[test]
+fn a_manual_run_that_moves_nothing_after_drift_lets_enabling_pass() {
+    let mut fx = Fixture::organized();
+    automatic::enable(&fx.store, &fx.ws).unwrap();
+    let lib = fx.root.join(LIBRARY);
+    fs::rename(lib.join("書類"), lib.join("Papers")).unwrap();
+    drift::sync(&fx.store, &fx.ws).unwrap();
+    let (q, _) = drift::open(&fx.store, &fx.ws).unwrap().remove(0);
+    drift::adopt(&mut fx.store, &fx.ws, &q).unwrap();
+    let err = automatic::enable(&fx.store, &fx.ws).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("a manual Run must finish first"),
+        "{err:#}"
+    );
+
+    let plan = make_plan(&fx.store, &fx.ws, &ByExtension, RunKind::Manual, NOW).unwrap();
+    assert!(plan.moves.is_empty());
+    let report = apply(&fx.store, &fx.ws, &plan.moves, &|| false).unwrap();
+    assert_eq!(report.done, 0);
+
+    assert!(automatic::enable(&fx.store, &fx.ws).unwrap());
+}
+
+#[test]
+fn declining_every_move_group_of_a_first_manual_run_lets_enabling_pass() {
+    let fx = Fixture::new();
+    fx.add("first.pdf");
+    let plan = make_plan(&fx.store, &fx.ws, &ByExtension, RunKind::Manual, NOW).unwrap();
+    assert_eq!(plan.moves.len(), 1);
+
+    // Every Move Group declined: nothing is approved.
+    let report = apply(&fx.store, &fx.ws, &[], &|| false).unwrap();
+    assert_eq!(report.done, 0);
+    assert!(fx.root.join("first.pdf").exists());
+
+    assert!(automatic::enable(&fx.store, &fx.ws).unwrap());
+}
+
+#[test]
+fn a_plan_that_is_only_shown_does_not_count_as_a_manual_run() {
+    let fx = Fixture::new();
+    fx.add("first.pdf");
+    // A dry run makes the Plan and applies nothing.
+    make_plan(&fx.store, &fx.ws, &ByExtension, RunKind::Manual, NOW).unwrap();
+
+    assert!(fx.store.runs(fx.ws.id).unwrap().is_empty());
+    let err = automatic::enable(&fx.store, &fx.ws).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("no manual Run has finished yet"),
+        "{err:#}"
+    );
+}
