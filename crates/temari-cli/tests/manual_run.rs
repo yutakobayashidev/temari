@@ -12,8 +12,9 @@ use temari_core::classify::{Classifier, ItemFacts, Judgement};
 use temari_core::drift;
 use temari_core::plan::{RunKind, make_plan};
 use temari_core::run::apply;
+use temari_core::split::SplitProposal;
 use temari_core::store::{Store, WorkspaceRecord};
-use temari_core::structure::{Destination, Structure};
+use temari_core::structure::{Destination, Structure, Subdivision};
 use temari_core::workspace::{self, LIBRARY, Readiness};
 
 /// Clearly sends every Item to the first Destination.
@@ -146,4 +147,53 @@ fn a_dry_run_records_no_run_and_a_real_one_does() {
 
     // The Run has nothing to undo, so `undo` has no Run to pick.
     assert!(err(&fx.temari(&["undo"])).contains("no Runs with moves yet"));
+}
+
+#[test]
+fn a_dry_run_records_structure_drift_without_recording_another_run() {
+    let fx = Fixture::new();
+    fs::write(fx.root.join("first.pdf"), b"first").unwrap();
+    let ready = Readiness {
+        wait_secs: 0,
+        stable_secs: 0,
+    };
+    let plan = make_plan(&fx.store, &fx.ws, &First, RunKind::Manual, ready).unwrap();
+    apply(&fx.store, &fx.ws, &plan.moves, &|| false).unwrap();
+    ok(&fx.temari(&["auto", "enable"]));
+    rename(&fx.root.join(LIBRARY), "書類", "Papers");
+
+    let before = fx.runs();
+    assert_eq!(fx.store.open_question_count(fx.ws.id).unwrap(), 0);
+    let out = ok(&fx.temari(&["run", "--dry-run"]));
+    assert!(out.contains("Structure Drift"), "{out}");
+    assert_eq!(fx.store.open_drift_questions(fx.ws.id).unwrap().len(), 1);
+    assert_eq!(fx.runs(), before);
+    assert!(err(&fx.temari(&["auto", "enable"])).contains("Structure Drift"));
+}
+
+#[test]
+fn accepting_a_split_in_a_dry_run_saves_the_structure_without_recording_a_run() {
+    let fx = Fixture::new();
+    let proposal = SplitProposal {
+        destination: "書類".into(),
+        subdivisions: vec![Subdivision::new("Invoices", "Invoices and receipts")],
+    };
+    let path = fx._tmp.path().join("split.toml");
+    fs::write(&path, proposal.to_toml().unwrap()).unwrap();
+
+    let out = ok(&fx.temari(&[
+        "structure",
+        "split",
+        "--accept",
+        path.to_str().unwrap(),
+        "--dry-run",
+    ]));
+    assert!(out.contains("Plan: 0 moves into Subdivisions"), "{out}");
+    let structure = fx.store.structure(fx.ws.id).unwrap();
+    assert_eq!(
+        structure.get("書類").unwrap().subdivisions,
+        proposal.subdivisions
+    );
+    assert_eq!(fx.store.open_question_count(fx.ws.id).unwrap(), 0);
+    assert_eq!(fx.runs(), 0);
 }
