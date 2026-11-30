@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use temari_core::classify::{Classifier, ItemFacts, Judgement};
 use temari_core::plan::{RunKind, make_plan};
-use temari_core::run::{apply, continue_run, undo_move, undo_run};
+use temari_core::run::{apply, continue_run, latest_run_with_moves, undo_move, undo_run};
 use temari_core::store::{MoveState, Store};
 use temari_core::structure::{Destination, Structure};
 use temari_core::workspace::{self, LIBRARY, Readiness, State};
@@ -361,4 +361,38 @@ fn undoing_a_stopped_run_drops_its_remaining_moves() {
     assert_eq!(undo.returned, 1);
     assert!(exists(&fx.root, "a.pdf") && exists(&fx.root, "b.pdf"));
     assert!(continue_run(&fx.store, &ws, Some(first.run_id), &|| false).is_err());
+}
+
+#[test]
+fn a_run_without_moves_is_recorded_and_undoing_it_does_nothing() {
+    let mut fx = fixture(&["invoice.pdf"]);
+    let ws = workspace::hand_over(&mut fx.store, &fx.root).unwrap();
+    fx.store.set_structure(ws.id, &structure()).unwrap();
+    let plan = make_plan(&fx.store, &ws, &ByExtension, RunKind::Manual, NOW).unwrap();
+    let first = apply(&fx.store, &ws, &plan.moves, &|| false).unwrap();
+    assert_eq!(first.done, 1);
+
+    let empty = apply(&fx.store, &ws, &[], &|| false).unwrap();
+    let runs = fx.store.runs(ws.id).unwrap();
+    assert_eq!(runs.last().map(|r| r.id), Some(empty.run_id));
+    assert_eq!(runs.last().unwrap().state, "finished");
+
+    let undo = undo_run(&fx.store, &ws, empty.run_id).unwrap();
+    assert_eq!((undo.returned, undo.removed_dirs), (0, 0));
+    assert!(undo.kept.is_empty());
+    assert!(exists(&fx.root, &format!("{LIBRARY}/書類/invoice.pdf")));
+    assert!(continue_run(&fx.store, &ws, Some(empty.run_id), &|| false).is_err());
+
+    // `undo` without a Run still returns the latest moves.
+    assert_eq!(
+        latest_run_with_moves(&fx.store, &ws).unwrap(),
+        Some(first.run_id)
+    );
+}
+
+#[test]
+fn undoing_a_run_of_another_workspace_fails() {
+    let mut fx = fixture(&[]);
+    let ws = workspace::hand_over(&mut fx.store, &fx.root).unwrap();
+    assert!(undo_run(&fx.store, &ws, 42).is_err());
 }
