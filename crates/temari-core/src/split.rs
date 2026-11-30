@@ -10,14 +10,20 @@
 //! Subdivision are judged again with an excerpt, as in a manual Run (ADR 0010).
 
 use std::collections::HashSet;
+use std::ffi::CString;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::OpenOptionsExt;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::catalog;
 use crate::classify::{
     Classifier, Judgement, PROPOSAL_THRESHOLDS, Thresholds, subdivisions_fitting,
 };
+use crate::content;
 use crate::drift;
 use crate::identity::{FileId, Stamp};
 use crate::plan::{MoveGroup, PlannedMove, free_target, read_contents};
@@ -123,6 +129,89 @@ pub fn candidates(destination: &Destination, own: Vec<Subdivision>) -> Vec<Subdi
         .collect()
 }
 
+struct SplitItems {
+    items: Vec<ScannedItem>,
+    content_folder: Option<File>,
+}
+
+impl SplitItems {
+    fn scan(store: &Store, ws: &WorkspaceRecord, destination: &Destination) -> Result<Self> {
+        let content_folder = if store.content_reading(ws.id)? {
+            let Some(folder) = open_content_folder(store, ws, &destination.name)? else {
+                return Ok(Self {
+                    items: Vec::new(),
+                    content_folder: None,
+                });
+            };
+            Some(folder)
+        } else {
+            None
+        };
+        let items = direct_items(store, ws, destination)?;
+        Ok(Self {
+            items,
+            content_folder,
+        })
+    }
+}
+
+/// Opens the Destination from the Workspace without following links in the
+/// Library or Destination components. Check the identity on the open handle.
+fn open_content_folder(
+    store: &Store,
+    ws: &WorkspaceRecord,
+    destination: &str,
+) -> Result<Option<File>> {
+    let root = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&ws.path)?;
+    if FileId::of(&root.metadata()?) != ws.id_on_disk {
+        bail!("the Workspace folder has changed");
+    }
+
+    let remembered = store.destination_folder(ws.id, destination)?;
+    let folder = open_child(&root, &ws.library, libc::O_DIRECTORY)
+        .and_then(|library| open_child(&library, destination, libc::O_DIRECTORY));
+    let folder = match folder {
+        Ok(folder) => folder,
+        Err(err) if err.kind() == io::ErrorKind::NotFound && remembered.is_none() => {
+            return Ok(None);
+        }
+        result => result
+            .with_context(|| format!("cannot open the folder of {destination:?} in the Library"))?,
+    };
+    let id = FileId::of(&folder.metadata()?);
+    if let Some(expected) = remembered {
+        if expected != Some(id) {
+            bail!(
+                "the folder of {destination:?} is in Structure Drift; answer it with `temari questions` first"
+            );
+        }
+    } else if let Some(other) = store.destination_of_folder(ws.id, id)? {
+        bail!("the folder named {destination:?} belongs to Destination {other:?}");
+    }
+    Ok(Some(folder))
+}
+
+fn open_child(parent: &File, name: &str, flags: libc::c_int) -> io::Result<File> {
+    let name = CString::new(name)?;
+    // SAFETY: parent and name stay valid for the call. On success the returned
+    // descriptor is new and ownership passes to File.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | flags,
+        )
+    };
+    if fd < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+}
+
 /// Judges `items` among `choices` by name. In a Workspace that allows Content
 /// Reading, files whose name does not `settle` are judged again with an
 /// excerpt of their contents, as in a manual Run (ADR 0010): accepting a split
@@ -132,20 +221,46 @@ fn judge(
     store: &Store,
     ws: &WorkspaceRecord,
     classifier: &dyn Classifier,
-    items: &[ScannedItem],
+    destination: &str,
+    source: &SplitItems,
     choices: &[Destination],
     settles: impl Fn(&Judgement) -> bool,
 ) -> Result<(Vec<Judgement>, Vec<bool>)> {
+    let items = &source.items;
     let facts: Vec<_> = items.iter().map(ScannedItem::facts).collect();
     let mut judgements = classifier.judge(&facts, choices)?;
-    let by_content = if store.content_reading(ws.id)? {
+    let by_content = if let Some(scanned_folder) = &source.content_folder
+        && store.content_reading(ws.id)?
+    {
+        // The name-only request may take time. Confirm the folder is still in
+        // place, then open each file relative to that verified directory.
+        let folder = open_content_folder(store, ws, destination)?;
+        let scanned_id = FileId::of(&scanned_folder.metadata()?);
+        let Some(folder) = folder else {
+            bail!("the folder of {destination:?} changed while classifying Items");
+        };
+        if FileId::of(&folder.metadata()?) != scanned_id {
+            bail!("the folder of {destination:?} changed while classifying Items");
+        }
         read_contents(
-            &ws.path,
             classifier,
             items,
             &mut judgements,
             choices,
             settles,
+            |item, extension| {
+                if item.stamp.size > content::MAX_FILE_BYTES {
+                    return None;
+                }
+                content::excerpt_with(extension, || {
+                    let file = open_child(&folder, item.file_name(), libc::O_NONBLOCK).ok()?;
+                    let meta = file.metadata().ok()?;
+                    (meta.is_file()
+                        && FileId::of(&meta) == item.file
+                        && Stamp::of(&meta) == item.stamp)
+                        .then_some(file)
+                })
+            },
         )?
     } else {
         vec![false; items.len()]
@@ -169,12 +284,12 @@ pub fn propose(
         bail!("there is no Destination named {destination:?}");
     };
     check_subdivisions(destination, candidates)?;
-    let items = direct_items(store, ws, d)?;
-    let found = if items.is_empty() || candidates.is_empty() {
+    let source = SplitItems::scan(store, ws, d)?;
+    let found = if source.items.is_empty() || candidates.is_empty() {
         Vec::new()
     } else {
         let choices: Vec<_> = candidates.iter().map(Subdivision::as_choice).collect();
-        let (judgements, _) = judge(store, ws, classifier, &items, &choices, |j| {
+        let (judgements, _) = judge(store, ws, classifier, &d.name, &source, &choices, |j| {
             PROPOSAL_THRESHOLDS.accepts(j) && choices.iter().any(|c| c.name == j.choice)
         })?;
         subdivisions_fitting(&judgements, &choices, min_items)
@@ -234,16 +349,16 @@ pub fn make_plan(
         );
     }
     let drifted: HashSet<&str> = drifts.iter().map(|x| x.destination.as_str()).collect();
-    let items = direct_items(store, ws, d)?;
+    let source = SplitItems::scan(store, ws, d)?;
     let mut plan = SplitPlan::default();
-    if items.is_empty() {
+    if source.items.is_empty() {
         return Ok(plan);
     }
     let choices: Vec<_> = d.subdivisions.iter().map(Subdivision::as_choice).collect();
     let fits = |j: &Judgement| Thresholds::MANUAL.accepts(j) && d.subdivision(&j.choice).is_some();
-    let (judgements, by_content) = judge(store, ws, classifier, &items, &choices, fits)?;
+    let (judgements, by_content) = judge(store, ws, classifier, &d.name, &source, &choices, fits)?;
     let mut taken = HashSet::new();
-    for ((item, j), by_content) in items.into_iter().zip(judgements).zip(by_content) {
+    for ((item, j), by_content) in source.items.into_iter().zip(judgements).zip(by_content) {
         let target = fits(&j)
             .then(|| place(&d.name, &j.choice))
             .filter(|p| !drifted.contains(p.as_str()));

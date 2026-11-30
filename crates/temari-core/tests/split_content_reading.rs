@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -17,6 +18,40 @@ use temari_core::workspace::{self, LIBRARY, Readiness};
 const MONEY: &str = "お金の書類";
 const BILLS: &str = "請求書";
 const RECEIPTS: &str = "領収書・レシート";
+
+/// Observes actual opens of a regular file, even if the excerpt is discarded.
+/// Linux supplies IN_OPEN. The classifier assertions run on every platform.
+#[cfg(target_os = "linux")]
+struct OpenWatch(fs::File);
+
+#[cfg(target_os = "linux")]
+impl OpenWatch {
+    fn new(path: &std::path::Path) -> Self {
+        use std::ffi::CString;
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a successful inotify_init1 returns a new descriptor. The
+        // watch uses that descriptor and a live NUL-terminated path.
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        let watch = unsafe { libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_OPEN) };
+        assert!(watch >= 0, "{}", std::io::Error::last_os_error());
+        Self(file)
+    }
+
+    fn saw_open(&mut self) -> bool {
+        use std::io::{ErrorKind, Read};
+
+        match self.0.read(&mut [0; 256]) {
+            Ok(n) => n > 0,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => false,
+            Err(err) => panic!("could not read the file-open watch: {err}"),
+        }
+    }
+}
 
 /// Settles every `.pdf` on "お金の書類" when Destinations are offered. Among
 /// Subdivisions, settles names starting with `inv` on "請求書" by name, and
@@ -194,8 +229,15 @@ fn without_consent_no_excerpt_is_made_or_sent() {
     let mut fx = Fixture::new();
     assert!(!fx.store.content_reading(fx.ws.id).unwrap());
     fx.accept();
+    #[cfg(target_os = "linux")]
+    let mut watch = OpenWatch::new(&fx.money.join("scan0001.txt"));
     let classifier = Recording::default();
     let plan = split::make_plan(&fx.store, &fx.ws, &classifier, MONEY).unwrap();
+    #[cfg(target_os = "linux")]
+    assert!(
+        !watch.saw_open(),
+        "the split Plan opened a file without consent"
+    );
 
     assert!(!classifier.asked.borrow().is_empty());
     assert!(classifier.asked_with_excerpt().is_empty());
@@ -207,6 +249,16 @@ fn without_consent_no_excerpt_is_made_or_sent() {
         staying(&plan),
         ["doc_a.txt", "first.pdf", "note.txt", "scan0001.txt"]
     );
+
+    #[cfg(target_os = "linux")]
+    {
+        workspace::set_content_reading(&fx.store, &fx.ws, true).unwrap();
+        split::make_plan(&fx.store, &fx.ws, &classifier, MONEY).unwrap();
+        assert!(
+            watch.saw_open(),
+            "the watch should see the read with consent"
+        );
+    }
 }
 
 #[test]
@@ -236,17 +288,56 @@ fn proposals_count_items_their_contents_settle_only_with_consent() {
             .collect::<Vec<_>>()
     };
 
+    #[cfg(target_os = "linux")]
+    let mut watch = OpenWatch::new(&fx.money.join("scan0001.txt"));
     let classifier = Recording::default();
     assert!(propose(&classifier).is_empty());
     assert!(classifier.asked_with_excerpt().is_empty());
+    #[cfg(target_os = "linux")]
+    assert!(
+        !watch.saw_open(),
+        "the split proposal opened a file without consent"
+    );
 
     workspace::set_content_reading(&fx.store, &fx.ws, true).unwrap();
     let classifier = Recording::default();
     assert_eq!(propose(&classifier), [BILLS]);
+    #[cfg(target_os = "linux")]
+    assert!(
+        watch.saw_open(),
+        "the watch should see the read with consent"
+    );
     assert!(
         !classifier
             .asked_with_excerpt()
             .contains(&"inv-1.pdf".to_string()),
         "a name that settles is not read"
     );
+}
+
+#[test]
+fn proposals_refuse_a_replaced_destination_before_contacting_the_classifier() {
+    for link in [false, true] {
+        let fx = Fixture::new();
+        workspace::set_content_reading(&fx.store, &fx.ws, true).unwrap();
+        fs::rename(&fx.money, fx.money.with_file_name("moved")).unwrap();
+        let replacement = if link {
+            let outside = fx._tmp.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            symlink(&outside, &fx.money).unwrap();
+            outside
+        } else {
+            fs::create_dir(&fx.money).unwrap();
+            fx.money.clone()
+        };
+        fs::write(replacement.join("scan0001.txt"), "請求書").unwrap();
+
+        let classifier = Recording::default();
+        let candidates = [Subdivision::new(BILLS, "請求書")];
+        assert!(
+            split::propose(&fx.store, &fx.ws, &classifier, MONEY, &candidates, 1).is_err(),
+            "a replaced Destination must be refused"
+        );
+        assert!(classifier.asked.borrow().is_empty());
+    }
 }

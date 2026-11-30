@@ -36,18 +36,29 @@ pub fn excerpt(path: &Path, extension: &str) -> Option<String> {
     if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
         return None;
     }
+    excerpt_with(extension, || File::open(path).ok())
+}
+
+/// Extracts from a file opened and checked by the caller.
+pub(crate) fn excerpt_with(extension: &str, open: impl FnOnce() -> Option<File>) -> Option<String> {
     let ext = extension.to_ascii_lowercase();
-    let raw = if TEXT_EXTENSIONS.contains(&ext.as_str()) {
-        text(path)
+    let extract = if TEXT_EXTENSIONS.contains(&ext.as_str()) {
+        text
     } else if ext == "pdf" {
-        pdf(path)
+        pdf
     } else if ext == "docx" {
-        docx(path)
+        docx
     } else if IMAGE_EXTENSIONS.contains(&ext.as_str()) {
-        image(path)
+        image
     } else {
-        None
-    }?;
+        return None;
+    };
+    let file = open()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let raw = extract(file)?;
     tidy(&raw)
 }
 
@@ -75,13 +86,9 @@ fn tidy(raw: &str) -> Option<String> {
 }
 
 /// The beginning of a UTF-8 text file.
-fn text(path: &Path) -> Option<String> {
+fn text(file: File) -> Option<String> {
     let mut buf = Vec::new();
-    File::open(path)
-        .ok()?
-        .take(MAX_CHARS as u64 * 4)
-        .read_to_end(&mut buf)
-        .ok()?;
+    file.take(MAX_CHARS as u64 * 4).read_to_end(&mut buf).ok()?;
     if buf.contains(&0) {
         return None;
     }
@@ -95,8 +102,12 @@ fn text(path: &Path) -> Option<String> {
 }
 
 /// Text from the text layer of the first pages. Scanned PDFs yield nothing.
-fn pdf(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
+fn pdf(file: File) -> Option<String> {
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return None;
+    }
     // The parser is third-party code fed arbitrary files; a panic in it must
     // not end the Run.
     std::panic::catch_unwind(|| {
@@ -124,10 +135,10 @@ fn pdf(path: &Path) -> Option<String> {
 }
 
 /// Text of the document body of a Word document.
-fn docx(path: &Path) -> Option<String> {
+fn docx(file: File) -> Option<String> {
     use quick_xml::events::Event;
 
-    let mut zip = zip::ZipArchive::new(BufReader::new(File::open(path).ok()?)).ok()?;
+    let mut zip = zip::ZipArchive::new(BufReader::new(file)).ok()?;
     let body = zip.by_name("word/document.xml").ok()?;
     let mut reader =
         quick_xml::Reader::from_reader(BufReader::new(body.take(MAX_DECOMPRESSED as u64)));
@@ -189,12 +200,12 @@ const SCREENSHOT_MARKERS: &[&str] = &[
 
 /// Camera make and model and screenshot markers, with the pixel size. Pixels
 /// are never read; an image with nothing but its pixel size yields nothing.
-fn image(path: &Path) -> Option<String> {
+fn image(file: File) -> Option<String> {
     let mut texts: Vec<String> = Vec::new();
     let mut camera: Vec<String> = Vec::new();
     let mut size: Option<(u32, u32)> = None;
 
-    let mut reader = BufReader::new(File::open(path).ok()?);
+    let mut reader = BufReader::new(file);
     if let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) {
         let get = |tag| {
             exif.get_field(tag, exif::In::PRIMARY)

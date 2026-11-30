@@ -144,12 +144,12 @@ pub fn make_plan(
     };
     let by_content = if kind.may_read_contents() && store.content_reading(ws.id)? {
         read_contents(
-            &ws.path,
             classifier,
             &eligible,
             &mut judgements,
             &structure.destinations,
             |j| settles(thresholds, &structure, j),
+            |item, extension| content::excerpt(&ws.path.join(&item.name), extension),
         )?
     } else {
         vec![false; eligible.len()]
@@ -253,12 +253,12 @@ fn settles(thresholds: Thresholds, structure: &Structure, j: &Judgement) -> bool
 /// empty excerpt, and folders, keep their name-only judgement. Returns, per
 /// Item, whether its judgement was made with an excerpt.
 pub(crate) fn read_contents(
-    root: &Path,
     classifier: &dyn Classifier,
     items: &[ScannedItem],
     judgements: &mut [Judgement],
     choices: &[Destination],
     settles: impl Fn(&Judgement) -> bool,
+    excerpt: impl Fn(&ScannedItem, &str) -> Option<String>,
 ) -> Result<Vec<bool>> {
     let mut by_content = vec![false; items.len()];
     let mut asked = Vec::new();
@@ -268,7 +268,7 @@ pub(crate) fn read_contents(
             continue;
         }
         let mut f = item.facts();
-        f.excerpt = content::excerpt(&root.join(&item.name), &f.extension);
+        f.excerpt = excerpt(item, &f.extension);
         if f.excerpt.is_some() {
             asked.push(i);
             facts.push(f);
