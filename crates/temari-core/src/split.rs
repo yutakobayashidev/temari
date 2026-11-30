@@ -6,6 +6,8 @@
 //! clearly fit. Accepting Subdivisions only changes the Structure; Items
 //! already in the Destination move only through a Plan the user approves
 //! Move Group by Move Group, and automatic Runs never move them.
+//! In a Workspace that allows Content Reading, Items whose names settle no
+//! Subdivision are judged again with an excerpt, as in a manual Run (ADR 0010).
 
 use std::collections::HashSet;
 
@@ -13,10 +15,12 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::catalog;
-use crate::classify::{Classifier, Thresholds, propose_subdivisions};
+use crate::classify::{
+    Classifier, Judgement, PROPOSAL_THRESHOLDS, Thresholds, subdivisions_fitting,
+};
 use crate::drift;
 use crate::identity::{FileId, Stamp};
-use crate::plan::{MoveGroup, PlannedMove, free_target};
+use crate::plan::{MoveGroup, PlannedMove, free_target, read_contents};
 use crate::run::{RunReport, apply_as};
 use crate::store::{Store, WorkspaceRecord};
 use crate::structure::{Destination, Subdivision, check_subdivisions, place};
@@ -119,6 +123,36 @@ pub fn candidates(destination: &Destination, own: Vec<Subdivision>) -> Vec<Subdi
         .collect()
 }
 
+/// Judges `items` among `choices` by name. In a Workspace that allows Content
+/// Reading, files whose name does not `settle` are judged again with an
+/// excerpt of their contents, as in a manual Run (ADR 0010): accepting a split
+/// is approved by the user like a manual Run. Returns each judgement and
+/// whether it was made with an excerpt.
+fn judge(
+    store: &Store,
+    ws: &WorkspaceRecord,
+    classifier: &dyn Classifier,
+    items: &[ScannedItem],
+    choices: &[Destination],
+    settles: impl Fn(&Judgement) -> bool,
+) -> Result<(Vec<Judgement>, Vec<bool>)> {
+    let facts: Vec<_> = items.iter().map(ScannedItem::facts).collect();
+    let mut judgements = classifier.judge(&facts, choices)?;
+    let by_content = if store.content_reading(ws.id)? {
+        read_contents(
+            &ws.path,
+            classifier,
+            items,
+            &mut judgements,
+            choices,
+            settles,
+        )?
+    } else {
+        vec![false; items.len()]
+    };
+    Ok((judgements, by_content))
+}
+
 /// Proposes Subdivisions for `destination` from `candidates`, keeping only
 /// those that at least `min_items` of the Items directly in it clearly fit.
 /// The proposal starts with the Subdivisions the Destination already has.
@@ -135,14 +169,15 @@ pub fn propose(
         bail!("there is no Destination named {destination:?}");
     };
     check_subdivisions(destination, candidates)?;
-    let facts: Vec<_> = direct_items(store, ws, d)?
-        .iter()
-        .map(ScannedItem::facts)
-        .collect();
-    let found = if facts.is_empty() || candidates.is_empty() {
+    let items = direct_items(store, ws, d)?;
+    let found = if items.is_empty() || candidates.is_empty() {
         Vec::new()
     } else {
-        propose_subdivisions(classifier, &facts, candidates, min_items)?
+        let choices: Vec<_> = candidates.iter().map(Subdivision::as_choice).collect();
+        let (judgements, _) = judge(store, ws, classifier, &items, &choices, |j| {
+            PROPOSAL_THRESHOLDS.accepts(j) && choices.iter().any(|c| c.name == j.choice)
+        })?;
+        subdivisions_fitting(&judgements, &choices, min_items)
     };
     Ok(SplitProposal {
         destination: d.name.clone(),
@@ -204,12 +239,12 @@ pub fn make_plan(
     if items.is_empty() {
         return Ok(plan);
     }
-    let facts: Vec<_> = items.iter().map(ScannedItem::facts).collect();
     let choices: Vec<_> = d.subdivisions.iter().map(Subdivision::as_choice).collect();
-    let judgements = classifier.judge(&facts, &choices)?;
+    let fits = |j: &Judgement| Thresholds::MANUAL.accepts(j) && d.subdivision(&j.choice).is_some();
+    let (judgements, by_content) = judge(store, ws, classifier, &items, &choices, fits)?;
     let mut taken = HashSet::new();
-    for (item, j) in items.into_iter().zip(judgements) {
-        let target = (Thresholds::MANUAL.accepts(&j) && d.subdivision(&j.choice).is_some())
+    for ((item, j), by_content) in items.into_iter().zip(judgements).zip(by_content) {
+        let target = fits(&j)
             .then(|| place(&d.name, &j.choice))
             .filter(|p| !drifted.contains(p.as_str()));
         match target {
@@ -219,7 +254,7 @@ pub fn make_plan(
                     item,
                     destination: p,
                     dst,
-                    by_content: false,
+                    by_content,
                 });
             }
             None => plan.staying.push(item),

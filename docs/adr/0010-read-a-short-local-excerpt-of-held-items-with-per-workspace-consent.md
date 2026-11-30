@@ -23,7 +23,7 @@ Temari extracts locally and sends only the extract, never file bytes:
 
 At most about 2,000 characters are sent per Item, together with the name facts already sent. Files larger than 50 MB are not read. An Item whose extract is empty or fails to read stays held, with no further fallback.
 
-The Item is classified again in the same form as before, a choice plus a separate scope question, with the extract added to the instructions. For now Content Reading is used only in manual Runs, where the user approves the Plan. Automatic Runs use it only after an experiment on a corpus labeled by the user shows that it does not add unsafe moves at the automatic thresholds. A first benchmark (`docs/experiments/2026-11-30-content-reading-of-held-items-with-jev.md`) added 26 correct moves and no unsafe move at the automatic thresholds, but its 86 Items were labeled by the agent.
+The Item is classified again in the same form as before, a choice plus a separate scope question, with the extract added to the instructions. For now Content Reading is used only where the user approves the Plan: in manual Runs, and when splitting a Destination into Subdivisions (ADR 0011), where it applies to Items directly in the Destination whose names settle no Subdivision. Automatic Runs use it only after an experiment on a corpus labeled by the user shows that it does not add unsafe moves at the automatic thresholds. A first benchmark (`docs/experiments/2026-11-30-content-reading-of-held-items-with-jev.md`) added 26 correct moves and no unsafe move at the automatic thresholds, but its 86 Items were labeled by the agent.
 
 ## Consequences
 

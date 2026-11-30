@@ -80,6 +80,16 @@ fn fitting<'a>(
     min_items: usize,
 ) -> Result<Vec<&'a Destination>> {
     let judgements = classifier.judge(items, catalog)?;
+    Ok(fitting_judged(&judgements, catalog, min_items))
+}
+
+/// Catalog entries that at least `min_items` of `judgements` clearly choose,
+/// most-chosen first; ties keep catalog order.
+fn fitting_judged<'a>(
+    judgements: &[Judgement],
+    catalog: &'a [Destination],
+    min_items: usize,
+) -> Vec<&'a Destination> {
     let mut counts: Vec<(usize, &Destination)> = catalog.iter().map(|d| (0, d)).collect();
     for j in judgements.iter().filter(|j| PROPOSAL_THRESHOLDS.accepts(j)) {
         if let Some(entry) = counts.iter_mut().find(|(_, d)| d.name == j.choice) {
@@ -88,7 +98,7 @@ fn fitting<'a>(
     }
     counts.retain(|(n, _)| *n >= min_items);
     counts.sort_by_key(|c| std::cmp::Reverse(c.0));
-    Ok(counts.into_iter().map(|(_, d)| d).collect())
+    counts.into_iter().map(|(_, d)| d).collect()
 }
 
 /// Builds a Structure Proposal from catalog entries that at least `min_items`
@@ -109,17 +119,16 @@ pub fn propose(
 /// Items a Subdivision candidate must clearly fit to be proposed (ADR 0011).
 pub const SUBDIVISION_MIN_ITEMS: usize = 5;
 
-/// Proposes the candidates that at least `min_items` of the Items directly in
-/// a Destination clearly fit, most-fitted first (ADR 0011).
-pub fn propose_subdivisions(
-    classifier: &dyn Classifier,
-    items: &[ItemFacts],
-    candidates: &[Subdivision],
+/// The candidates that at least `min_items` of `judgements`, made among
+/// `choices` (the candidates as [`Subdivision::as_choice`]), clearly choose,
+/// most-chosen first (ADR 0011).
+pub fn subdivisions_fitting(
+    judgements: &[Judgement],
+    choices: &[Destination],
     min_items: usize,
-) -> Result<Vec<Subdivision>> {
-    let choices: Vec<Destination> = candidates.iter().map(Subdivision::as_choice).collect();
-    Ok(fitting(classifier, items, &choices, min_items)?
+) -> Vec<Subdivision> {
+    fitting_judged(judgements, choices, min_items)
         .into_iter()
         .map(|d| Subdivision::new(d.name.clone(), d.description.clone()))
-        .collect())
+        .collect()
 }
