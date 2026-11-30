@@ -21,9 +21,12 @@ pub struct RunReport {
     pub stopped: bool,
 }
 
-/// Applies approved moves in one Run. Every approved move is recorded as
-/// planned before the first one happens, so a Stopped Run knows what is left.
-/// `stop` is asked before each move; when set, the Run becomes a Stopped Run.
+/// Applies approved moves in one manual Run. Every approved move is recorded
+/// as planned before the first one happens, so a Stopped Run knows what is
+/// left. `stop` is asked before each move; when set, the Run becomes a Stopped
+/// Run. With no approved moves, the Run is still recorded as finished: the
+/// user has seen the Plan and decided on it, which is what a finished manual
+/// Run means for Automatic Organization (ADR 0002).
 pub fn apply(
     store: &Store,
     ws: &WorkspaceRecord,
@@ -280,16 +283,16 @@ pub struct UndoReport {
 }
 
 /// Returns every move of a Run, newest first, and removes Destinations the Run
-/// created if they are left empty. Moves a Stopped Run still had planned are
+/// created if they are left empty. A Run without moves is left as it is. Moves a Stopped Run still had planned are
 /// dropped, so the Run can no longer be continued.
 pub fn undo_run(store: &Store, ws: &WorkspaceRecord, run: i64) -> Result<UndoReport> {
+    if !store.runs(ws.id)?.iter().any(|r| r.id == run) {
+        bail!("Run {run} does not belong to this Workspace");
+    }
     refuse_before_reconnect(store, ws, run)?;
     let _lock = store.lock(ws)?;
     recover_locked(store, ws)?;
     let moves = store.moves_of_run(run)?;
-    if moves.is_empty() && store.run_dirs(run)?.is_empty() {
-        bail!("Run {run} has no moves");
-    }
     let mut report = UndoReport::default();
     for m in moves.iter().filter(|m| m.state == MoveState::Planned) {
         store.set_move_state(
@@ -307,6 +310,18 @@ pub fn undo_run(store: &Store, ws: &WorkspaceRecord, run: i64) -> Result<UndoRep
         }
     }
     Ok(report)
+}
+
+/// The latest Run of `ws` with moves or created folders, which is what
+/// `undo` returns by default. Runs where nothing was approved are skipped,
+/// since undoing them would do nothing.
+pub fn latest_run_with_moves(store: &Store, ws: &WorkspaceRecord) -> Result<Option<i64>> {
+    for r in store.runs(ws.id)?.iter().rev() {
+        if !store.moves_of_run(r.id)?.is_empty() || !store.run_dirs(r.id)?.is_empty() {
+            return Ok(Some(r.id));
+        }
+    }
+    Ok(None)
 }
 
 /// Removes a folder a Run created if it is empty, and reports whether it did.

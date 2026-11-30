@@ -13,7 +13,9 @@ use temari_core::drift::{self, Drift, DriftKind, DriftOutcome};
 use temari_core::jev::Jev;
 use temari_core::plan::{HoldReason, MoveGroup, PlannedMove, RunKind, make_plan};
 use temari_core::questions::{self, Outcome};
-use temari_core::run::{RunReport, apply, continue_run, recover, undo_move, undo_run};
+use temari_core::run::{
+    RunReport, apply, continue_run, latest_run_with_moves, recover, undo_move, undo_run,
+};
 use temari_core::shell::quote as shell;
 use temari_core::split::{self, SplitProposal};
 use temari_core::store::{DriftQuestionRecord, MoveState, QuestionRecord, Store, WorkspaceRecord};
@@ -86,7 +88,7 @@ enum Cmd {
         #[arg(long, requires = "continue_")]
         run: Option<i64>,
     },
-    /// Undo a Run (the latest by default), or a single move.
+    /// Undo a Run (by default the latest one with moves), or a single move.
     Undo {
         #[arg(long, conflicts_with = "move_")]
         run: Option<i64>,
@@ -398,11 +400,7 @@ fn real_main() -> Result<()> {
             let ws = workspace::open(&store, &cli.workspace)?;
             let id = match run {
                 Some(id) => id,
-                None => store
-                    .runs(ws.id)?
-                    .last()
-                    .map(|r| r.id)
-                    .context("no Runs yet")?,
+                None => latest_run_with_moves(&store, &ws)?.context("no Runs with moves yet")?,
             };
             let r = undo_run(&store, &ws, id)?;
             println!(
@@ -759,8 +757,15 @@ fn run(
         println!();
         print_drifts(&plan.drifts);
     }
-    if dry_run || approved.is_empty() {
+    if dry_run {
         println!("\nNothing moved.");
+        return print_open_questions(store, ws);
+    }
+    // A Plan the user has decided on finishes a manual Run even when nothing
+    // was approved, so Automatic Organization can be permitted again (ADR 0002).
+    if approved.is_empty() {
+        let report = apply(store, ws, &[], &|| false)?;
+        println!("\nRun {}: nothing moved.", report.run_id);
         return print_open_questions(store, ws);
     }
     let stop = stop_on_ctrl_c()?;
