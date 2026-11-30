@@ -1,12 +1,15 @@
-//! `temari run` as the user runs it, for Plans where nothing moves. These
-//! Plans hold no loose Items, so Jev is never asked and a placeholder key is
-//! enough.
+//! `temari run` as the user runs it, for Plans where nothing moves.
+
+#[allow(dead_code, reason = "the subprocess supplies its own entry point")]
+#[path = "../src/main.rs"]
+mod cli;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use anyhow::Result;
+use clap::Parser;
 use temari_core::automatic;
 use temari_core::classify::{Classifier, ItemFacts, Judgement};
 use temari_core::drift;
@@ -30,6 +33,21 @@ impl Classifier for First {
                 scope: 0.95,
             })
             .collect())
+    }
+}
+
+struct Unclear;
+
+impl Classifier for Unclear {
+    fn judge(&self, items: &[ItemFacts], destinations: &[Destination]) -> Result<Vec<Judgement>> {
+        Ok(vec![
+            Judgement {
+                choice: destinations[0].name.clone(),
+                confidence: 0.5,
+                scope: 0.0,
+            };
+            items.len()
+        ])
     }
 }
 
@@ -78,6 +96,33 @@ impl Fixture {
     fn runs(&self) -> usize {
         self.store.runs(self.ws.id).unwrap().len()
     }
+
+    fn run_with_unclear_classifier(&self, mode: &str) -> Output {
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "run_with_unclear_classifier",
+                "--ignored",
+                "--nocapture",
+            ])
+            .current_dir(&self.root)
+            .env("TEMARI_STATE_DIR", &self.state)
+            .env("TEMARI_TEST_RUN_MODE", mode)
+            .output()
+            .unwrap()
+    }
+}
+
+// Run the same parser and dispatcher in a child process to capture CLI output
+// while substituting a classifier that never calls Jev.
+#[test]
+#[ignore = "subprocess entry point for the Held Item test"]
+fn run_with_unclear_classifier() {
+    let Ok(mode) = std::env::var("TEMARI_TEST_RUN_MODE") else {
+        return;
+    };
+    let args = cli::Cli::try_parse_from(["temari", "run", "--now", &mode]).unwrap();
+    cli::dispatch(args, || Ok(Unclear)).unwrap();
 }
 
 fn ok(out: &Output) -> String {
@@ -147,6 +192,27 @@ fn a_dry_run_records_no_run_and_a_real_one_does() {
 
     // The Run has nothing to undo, so `undo` has no Run to pick.
     assert!(err(&fx.temari(&["undo"])).contains("no Runs with moves yet"));
+}
+
+#[test]
+fn a_dry_run_lists_held_items_and_a_manual_run_opens_their_questions() {
+    let fx = Fixture::new();
+    let name = "unclassified.bin";
+    fs::write(fx.root.join(name), b"unclassified").unwrap();
+
+    let before = fx.store.open_question_count(fx.ws.id).unwrap();
+    assert_eq!(before, 0);
+    let out = ok(&fx.run_with_unclear_classifier("--dry-run"));
+    assert!(out.contains("Plan: 0 moves, 1 held"), "{out}");
+    assert!(out.lines().any(|line| line.trim() == name), "{out}");
+    assert_eq!(fx.store.open_question_count(fx.ws.id).unwrap(), before);
+
+    let out = ok(&fx.run_with_unclear_classifier("--yes"));
+    assert!(out.contains("Open Questions: 1."), "{out}");
+    assert_eq!(fx.store.open_question_count(fx.ws.id).unwrap(), before + 1);
+    let questions = fx.store.open_questions(fx.ws.id).unwrap();
+    assert_eq!(questions[0].name, name);
+    assert!(fx.root.join(name).is_file());
 }
 
 #[test]

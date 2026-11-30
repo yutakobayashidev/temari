@@ -24,7 +24,7 @@ use temari_core::workspace::{self, Readiness, State};
 
 #[derive(Parser)]
 #[command(name = "temari", version, about = "Organize files from the terminal")]
-struct Cli {
+pub(crate) struct Cli {
     /// The Workspace to act on.
     #[arg(short, long, global = true, default_value = ".")]
     workspace: PathBuf,
@@ -185,7 +185,13 @@ fn main() {
 }
 
 fn real_main() -> Result<()> {
-    let cli = Cli::parse();
+    dispatch(Cli::parse(), Jev::from_env)
+}
+
+pub(crate) fn dispatch<C: Classifier>(
+    cli: Cli,
+    manual_classifier: impl FnOnce() -> Result<C>,
+) -> Result<()> {
     let mut store = Store::open_default()?;
     match cli.command {
         Cmd::Init { path } => {
@@ -379,8 +385,8 @@ fn real_main() -> Result<()> {
             } else {
                 Readiness::default()
             };
-            let jev = Jev::from_env()?;
-            run(&store, &ws, &jev, readiness, dry_run, yes)?;
+            let classifier = manual_classifier()?;
+            run(&store, &ws, &classifier, readiness, dry_run, yes)?;
             if !dry_run {
                 print_crowded(&store, &ws)?;
             }
