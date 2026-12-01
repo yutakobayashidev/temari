@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use temari_core::classify::{Classifier, ItemFacts, Judgement};
-use temari_core::plan::{RunKind, make_plan};
+use temari_core::plan::{RunKind, make_plan, preview_plan};
 use temari_core::questions::{self, Outcome};
 use temari_core::run::{apply, undo_run};
 use temari_core::store::{QuestionRecord, Store, WorkspaceRecord};
@@ -93,6 +93,26 @@ impl Fixture {
     fn exists(&self, rel: &str) -> bool {
         self.root.join(rel).exists()
     }
+}
+
+#[test]
+fn previewing_held_items_keeps_the_question_count_until_a_manual_run() {
+    let fx = Fixture::new(&["blob.bin"]);
+    fx.plan();
+    assert_eq!(fx.open_names(), ["blob.bin"]);
+
+    fs::write(fx.root.join("notes.txt"), b"notes").unwrap();
+    let before = fx.open();
+    let count = fx.store.open_question_count(fx.ws.id).unwrap();
+    let preview = preview_plan(&fx.store, &fx.ws, &Fake, RunKind::Manual, NOW).unwrap();
+    assert!(preview.held.iter().any(|h| h.item.name == "notes.txt"));
+    assert_eq!(fx.store.open_question_count(fx.ws.id).unwrap(), count);
+    assert_eq!(fx.open()[0].id, before[0].id);
+
+    let plan = fx.plan();
+    apply(&fx.store, &fx.ws, &plan.moves, &|| false).unwrap();
+    assert_eq!(fx.open_names(), ["blob.bin", "notes.txt"]);
+    assert!(fx.exists("notes.txt"));
 }
 
 #[test]
