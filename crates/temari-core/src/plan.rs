@@ -10,7 +10,7 @@ use crate::content;
 use crate::drift;
 use crate::questions;
 use crate::store::{Store, WorkspaceRecord};
-use crate::structure::{Structure, Subdivision, place};
+use crate::structure::{Destination, Structure, Subdivision, place};
 use crate::workspace::{self, Readiness, ScannedItem, State};
 
 #[derive(Clone, Debug)]
@@ -150,23 +150,30 @@ pub fn preview_plan(
         }
     }
     let facts: Vec<_> = eligible.iter().map(ScannedItem::facts).collect();
-    let judgements = if facts.is_empty() {
+    let mut judgements = if facts.is_empty() {
         Vec::new()
     } else {
         classifier.judge_structure(&facts, &structure)?
     };
-    let mut judged: Vec<Judged> = eligible
-        .into_iter()
-        .zip(judgements)
-        .map(|(item, judgement)| Judged {
+    let by_content = if kind.may_read_contents() && store.content_reading(ws.id)? {
+        read_contents(
+            classifier,
+            &eligible,
+            &mut judgements,
+            &structure.destinations,
+            |j| settles(thresholds, &structure, j),
+            |item, extension| content::excerpt(&ws.path.join(&item.name), extension),
+        )?
+    } else {
+        vec![false; eligible.len()]
+    };
+    let judged = eligible.into_iter().zip(judgements).zip(by_content).map(
+        |((item, judgement), by_content)| Judged {
             item,
             judgement,
-            by_content: false,
-        })
-        .collect();
-    if kind.may_read_contents() && store.content_reading(ws.id)? {
-        read_contents(ws, classifier, &structure, thresholds, &mut judged)?;
-    }
+            by_content,
+        },
+    );
     let mut settled = Vec::new();
     for j in judged {
         if settles(thresholds, &structure, &j.judgement) {
@@ -253,37 +260,41 @@ fn settles(thresholds: Thresholds, structure: &Structure, j: &Judgement) -> bool
     thresholds.accepts(j) && structure.get(&j.choice).is_some()
 }
 
-/// Classifies again, with an excerpt, each file whose name settled nothing
-/// (ADR 0010). Files with an empty excerpt keep their name-only judgement.
-fn read_contents(
-    ws: &WorkspaceRecord,
+/// Classifies again among `choices`, with an excerpt of its contents, each
+/// file whose name-only judgement does not `settle` (ADR 0010). Files with an
+/// empty excerpt, and folders, keep their name-only judgement. Returns, per
+/// Item, whether its judgement was made with an excerpt.
+pub(crate) fn read_contents(
     classifier: &dyn Classifier,
-    structure: &Structure,
-    thresholds: Thresholds,
-    judged: &mut [Judged],
-) -> Result<()> {
+    items: &[ScannedItem],
+    judgements: &mut [Judgement],
+    choices: &[Destination],
+    settles: impl Fn(&Judgement) -> bool,
+    excerpt: impl Fn(&ScannedItem, &str) -> Option<String>,
+) -> Result<Vec<bool>> {
+    let mut by_content = vec![false; items.len()];
     let mut asked = Vec::new();
     let mut facts = Vec::new();
-    for (i, j) in judged.iter().enumerate() {
-        if j.item.is_dir || settles(thresholds, structure, &j.judgement) {
+    for (i, (item, j)) in items.iter().zip(judgements.iter()).enumerate() {
+        if item.is_dir || settles(j) {
             continue;
         }
-        let mut f = j.item.facts();
-        f.excerpt = content::excerpt(&ws.path.join(&j.item.name), &f.extension);
+        let mut f = item.facts();
+        f.excerpt = excerpt(item, &f.extension);
         if f.excerpt.is_some() {
             asked.push(i);
             facts.push(f);
         }
     }
     if facts.is_empty() {
-        return Ok(());
+        return Ok(by_content);
     }
-    let again = classifier.judge_structure(&facts, structure)?;
+    let again = classifier.judge(&facts, choices)?;
     for (i, judgement) in asked.into_iter().zip(again) {
-        judged[i].judgement = judgement;
-        judged[i].by_content = true;
+        judgements[i] = judgement;
+        by_content[i] = true;
     }
-    Ok(())
+    Ok(by_content)
 }
 
 /// Picks `Library/<place>/name`, where a place is a Destination or a

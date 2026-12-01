@@ -18,6 +18,8 @@ When more than 25 Items sit directly in a Destination, `temari status` and the e
 
 Accepting Subdivisions creates a Plan that moves Items directly in the Destination into them. The Plan is approved Move Group by Move Group like any manual Run, and its moves are recorded and undoable like other moves. Items that fit no Subdivision stay directly in the Destination. Automatic Runs never move Items that are already in the Library.
 
+In a Workspace that allows Content Reading (ADR 0010), both the proposal and the Plan judge again, with the same short excerpt as a manual Run, each file directly in the Destination whose name settles no Subdivision and whose identity has no Exclusion. Both check the Destination before extracting contents and refuse to read from a replacement of a remembered folder or through a symbolic link in the Library or Destination path. Moves settled by an excerpt are marked and counted in the Plan like those of a manual Run. In a Workspace that does not allow Content Reading, only names are used.
+
 From then on, an Item classified to the Destination is classified again among its Subdivisions, with the same choice and scope questions and thresholds. If that second judgement does not clear the thresholds, the Item goes directly into the Destination instead of being held, because its Destination is already settled.
 
 ## Consequences

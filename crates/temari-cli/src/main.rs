@@ -339,8 +339,8 @@ pub(crate) fn dispatch<C: Classifier>(
                     workspace::set_content_reading(&store, &ws, true)?;
                     println!("Content Reading is on for {}.", ws.path.display());
                     println!(
-                        "Manual Runs read Items whose names settle no Destination, extract up to \
-                         {} characters locally (text, PDF text layer, docx body, image camera and \
+                        "Manual Runs and `structure split` read Items whose names settle no \
+                         Destination or Subdivision, extract up to {} characters locally (text, PDF text layer, docx body, image camera and \
                          screenshot metadata), and send only that excerpt to the classifier. Files \
                          over {} MB are not read. Automatic Runs never read contents.",
                         content::MAX_CHARS,
@@ -735,15 +735,10 @@ fn run(
         make_plan(store, ws, classifier, RunKind::Manual, readiness)?
     };
     let order = store.structure(ws.id)?.places();
-    let by_content = plan.moves.iter().filter(|m| m.by_content).count();
     println!(
         "Plan: {} moves{}, {} held, {} waiting, {} moved back, {} excluded.",
         plan.moves.len(),
-        if by_content > 0 {
-            format!(" ({by_content} settled by {CONTENT_MARK})")
-        } else {
-            String::new()
-        },
+        settled_by_content(&plan.moves),
         plan.held.len(),
         plan.waiting.len(),
         plan.moved_back.len(),
@@ -789,6 +784,14 @@ fn run(
     println!("\nMoving {} Items.", approved.len());
     let report = apply(store, ws, &approved, &stop)?;
     print_report(store, ws, &report)
+}
+
+/// " (N settled by [contents])" when Content Reading settled any of `moves`.
+fn settled_by_content(moves: &[PlannedMove]) -> String {
+    match moves.iter().filter(|m| m.by_content).count() {
+        0 => String::new(),
+        n => format!(" ({n} settled by {CONTENT_MARK})"),
+    }
 }
 
 /// Shows each Move Group and asks whether to approve it. Returns the
@@ -855,6 +858,12 @@ fn propose_split(
         "Asking Jev which of {} candidates fits each of {n} Items in {destination}…",
         candidates.len()
     );
+    if store.content_reading(ws.id)? {
+        eprintln!(
+            "Content Reading is on: files whose names fit no candidate are asked again with a \
+             short excerpt of their contents."
+        );
+    }
     let p = split::propose(store, ws, &jev, destination, &candidates, min_items)?;
     if p.subdivisions.len() == d.subdivisions.len() {
         bail!(
@@ -883,8 +892,9 @@ fn split_existing(
     let plan = split::make_plan(store, ws, classifier, destination)?;
     let order = store.structure(ws.id)?.places();
     println!(
-        "Plan: {} moves into Subdivisions, {} stay directly in {destination}.",
+        "Plan: {} moves into Subdivisions{}, {} stay directly in {destination}.",
         plan.moves.len(),
+        settled_by_content(&plan.moves),
         plan.staying.len()
     );
     let approved = approve(plan.groups(&order), dry_run, yes)?;
