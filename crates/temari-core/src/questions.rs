@@ -1,14 +1,14 @@
 //! Questions about Held Items and the user's answers to them.
 //!
-//! Making a Plan opens a Question for each Held Item. Each answer is kept as
-//! soon as it is given, and moves made from an answer are recorded in a Run of
-//! their own, so they can be undone like any other Run (ADR 0002, ADR 0003).
+//! Preparing a Run opens a Question for each unclear Held Item. Each answer
+//! is kept as soon as it is given, and moves made from an answer are recorded
+//! in a Run of their own, so they can be undone like any other Run (ADR 0002, ADR 0003).
 
 use std::collections::HashSet;
 
 use anyhow::{Result, bail};
 
-use crate::plan::{PlannedMove, free_target};
+use crate::plan::{HoldReason, Plan, PlannedMove, free_target};
 use crate::run::apply_as;
 use crate::store::{Answer, QuestionRecord, Store, WorkspaceRecord};
 use crate::structure::Destination;
@@ -33,6 +33,18 @@ pub enum Outcome {
     NotMoved(String),
     /// The Item is gone or excluded, so the Question was closed unanswered.
     Closed(String),
+}
+
+/// Opens a Question for each Item the Plan holds because no single
+/// Destination clearly fits it. Items held by Structure Drift get none; the
+/// Drift has its own Question. An Item that already has an open Question
+/// keeps it, under its current name.
+pub(crate) fn open_for_held(store: &Store, ws: &WorkspaceRecord, plan: &Plan) -> Result<()> {
+    let now = now_secs();
+    for h in plan.held.iter().filter(|h| h.reason == HoldReason::Unclear) {
+        store.open_question(ws.id, h.item.file, &h.item.name, now)?;
+    }
+    Ok(())
 }
 
 /// Closes open Questions whose Items are no longer directly under the

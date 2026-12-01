@@ -11,7 +11,7 @@ use temari_core::classify::{Classifier, propose};
 use temari_core::content;
 use temari_core::drift::{self, Drift, DriftKind, DriftOutcome};
 use temari_core::jev::Jev;
-use temari_core::plan::{HoldReason, MoveGroup, PlannedMove, RunKind, make_plan};
+use temari_core::plan::{HoldReason, MoveGroup, PlannedMove, RunKind, make_plan, preview_plan};
 use temari_core::questions::{self, Outcome};
 use temari_core::run::{
     RunReport, apply, continue_run, latest_run_with_moves, recover, undo_move, undo_run,
@@ -24,7 +24,7 @@ use temari_core::workspace::{self, Readiness, State};
 
 #[derive(Parser)]
 #[command(name = "temari", version, about = "Organize files from the terminal")]
-struct Cli {
+pub(crate) struct Cli {
     /// The Workspace to act on.
     #[arg(short, long, global = true, default_value = ".")]
     workspace: PathBuf,
@@ -185,7 +185,13 @@ fn main() {
 }
 
 fn real_main() -> Result<()> {
-    let cli = Cli::parse();
+    dispatch(Cli::parse(), Jev::from_env)
+}
+
+pub(crate) fn dispatch<C: Classifier>(
+    cli: Cli,
+    manual_classifier: impl FnOnce() -> Result<C>,
+) -> Result<()> {
     let mut store = Store::open_default()?;
     match cli.command {
         Cmd::Init { path } => {
@@ -379,9 +385,11 @@ fn real_main() -> Result<()> {
             } else {
                 Readiness::default()
             };
-            let jev = Jev::from_env()?;
-            run(&store, &ws, &jev, readiness, dry_run, yes)?;
-            print_crowded(&store, &ws)?;
+            let classifier = manual_classifier()?;
+            run(&store, &ws, &classifier, readiness, dry_run, yes)?;
+            if !dry_run {
+                print_crowded(&store, &ws)?;
+            }
         }
         Cmd::Undo {
             move_: Some(id), ..
@@ -721,7 +729,11 @@ fn run(
     dry_run: bool,
     yes: bool,
 ) -> Result<()> {
-    let plan = make_plan(store, ws, classifier, RunKind::Manual, readiness)?;
+    let plan = if dry_run {
+        preview_plan(store, ws, classifier, RunKind::Manual, readiness)?
+    } else {
+        make_plan(store, ws, classifier, RunKind::Manual, readiness)?
+    };
     let order = store.structure(ws.id)?.places();
     println!(
         "Plan: {} moves{}, {} held, {} waiting, {} moved back, {} excluded.",
@@ -759,7 +771,7 @@ fn run(
     }
     if dry_run {
         println!("\nNothing moved.");
-        return print_open_questions(store, ws);
+        return Ok(());
     }
     // A Plan the user has decided on finishes a manual Run even when nothing
     // was approved, so Automatic Organization can be permitted again (ADR 0002).
@@ -886,6 +898,10 @@ fn split_existing(
         plan.staying.len()
     );
     let approved = approve(plan.groups(&order), dry_run, yes)?;
+    if dry_run {
+        let staying: Vec<_> = plan.staying.iter().map(|item| item.name.as_str()).collect();
+        print_names("Items staying in place:", &staying);
+    }
     if dry_run || approved.is_empty() {
         println!("\nNothing moved.");
         return Ok(());

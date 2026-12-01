@@ -11,7 +11,6 @@ use crate::drift;
 use crate::questions;
 use crate::store::{Store, WorkspaceRecord};
 use crate::structure::{Destination, Structure, Subdivision, place};
-use crate::time::now_secs;
 use crate::workspace::{self, Readiness, ScannedItem, State};
 
 #[derive(Clone, Debug)]
@@ -34,7 +33,7 @@ pub struct HeldItem {
 /// Why an Eligible Item stays where it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HoldReason {
-    /// No single Destination clearly fits it; a Question is opened for it.
+    /// No single Destination clearly fits it.
     Unclear,
     /// Its Destination is in Structure Drift. The Drift has its own Question,
     /// and the Item is classified again once the Drift is resolved.
@@ -42,8 +41,6 @@ pub enum HoldReason {
 }
 
 /// The moves proposed for one Run, plus the Items it leaves alone and why.
-/// Making a Plan opens a Question for each Held Item that no Destination
-/// clearly fits and has none open, and one for each Structure Drift.
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
     pub moves: Vec<PlannedMove>,
@@ -105,10 +102,26 @@ impl RunKind {
     }
 }
 
-/// Makes the Plan for a Run. Each Eligible Item is classified by its name.
+/// Makes the Plan for a Run and opens Questions for unclear Held Items.
+pub fn make_plan(
+    store: &Store,
+    ws: &WorkspaceRecord,
+    classifier: &dyn Classifier,
+    kind: RunKind,
+    readiness: Readiness,
+) -> Result<Plan> {
+    let plan = preview_plan(store, ws, classifier, kind, readiness)?;
+    questions::open_for_held(store, ws, &plan)?;
+    Ok(plan)
+}
+
+/// Previews a Plan. Each Eligible Item is classified by its name.
 /// In a manual Run in a Workspace that allows Content Reading, Items the name
 /// leaves unclear are classified again with an excerpt of their contents.
-pub fn make_plan(
+///
+/// Like `status`, this detects Structure Drift and closes Questions for
+/// Items that have left the Workspace root or are now excluded.
+pub fn preview_plan(
     store: &Store,
     ws: &WorkspaceRecord,
     classifier: &dyn Classifier,
@@ -166,7 +179,6 @@ pub fn make_plan(
         if settles(thresholds, &structure, &j.judgement) {
             settled.push(j);
         } else {
-            store.open_question(ws.id, j.item.file, &j.item.name, now_secs())?;
             plan.held.push(HeldItem {
                 item: j.item,
                 judgement: j.judgement,
