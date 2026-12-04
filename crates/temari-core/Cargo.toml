@@ -11,6 +11,7 @@ blake3 = "1.8.8"
 kamadak-exif = "0.6.2"
 libc = "0.2.191"
 lopdf = { version = "0.47.0", default-features = false }
+pdf-extract = "0.12.1"
 quick-xml = "0.42.0"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }

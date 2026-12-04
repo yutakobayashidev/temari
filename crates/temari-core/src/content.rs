@@ -18,11 +18,11 @@ const MAX_DECOMPRESSED: usize = 16 * 1024 * 1024;
 
 const TEXT_EXTENSIONS: &[&str] = &[
     "txt", "text", "md", "markdown", "rst", "org", "csv", "tsv", "json", "ndjson", "jsonl", "yaml",
-    "yml", "toml", "ini", "xml", "html", "htm", "log", "tex", "bib", "patch", "diff", "srt", "vtt",
-    "rs", "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "go", "java", "kt", "swift", "c", "h",
-    "cc", "cpp", "hpp", "cs", "rb", "php", "lua", "sh", "bash", "zsh", "fish", "sql", "r", "nix",
-    "tf", "css", "scss", "vue", "svelte", "dart", "scala", "hs", "ex", "exs", "el", "vim", "pl",
-    "ps1", "bat", "sol", "typ",
+    "yml", "toml", "ini", "xml", "xtx", "html", "htm", "log", "tex", "bib", "patch", "diff", "srt",
+    "vtt", "rs", "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "go", "java", "kt", "swift", "c",
+    "h", "cc", "cpp", "hpp", "cs", "rb", "php", "lua", "sh", "bash", "zsh", "fish", "sql", "r",
+    "nix", "tf", "css", "scss", "vue", "svelte", "dart", "scala", "hs", "ex", "exs", "el", "vim",
+    "pl", "ps1", "bat", "sol", "typ",
 ];
 const IMAGE_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "heic", "heif", "avif", "webp", "tif", "tiff",
@@ -108,10 +108,14 @@ fn pdf(file: File) -> Option<String> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return None;
     }
-    // The parser is third-party code fed arbitrary files; a panic in it must
-    // not end the Run.
+    // The parsers are third-party code fed arbitrary files; a panic in them
+    // must not end the Run.
     std::panic::catch_unwind(|| {
         let doc = lopdf::Document::load_mem(&bytes).ok()?;
+        // Decodes text through each font's encoding and Unicode map.
+        let decoder = std::panic::catch_unwind(|| pdf_extract::Document::load_mem(&bytes).ok())
+            .ok()
+            .flatten();
         let mut out = String::new();
         let pages: Vec<u32> = doc
             .get_pages()
@@ -120,16 +124,34 @@ fn pdf(file: File) -> Option<String> {
             .take(PDF_PAGES as usize)
             .collect();
         for page in pages {
-            if let Ok(t) = doc.extract_text_with_limit(&[page], MAX_DECOMPRESSED) {
-                out.push_str(&t);
-                out.push('\n');
-            }
+            // This also keeps a page whose contents decompress past the limit
+            // away from the decoder, which has no limit of its own.
+            let Ok(plain) = doc.extract_text_with_limit(&[page], MAX_DECOMPRESSED) else {
+                continue;
+            };
+            let decoded = decoder.as_ref().and_then(|d| decode_page(d, page));
+            out.push_str(decoded.as_deref().unwrap_or(&plain));
+            out.push('\n');
             if out.chars().count() >= MAX_CHARS * 2 {
                 break;
             }
         }
         Some(out)
     })
+    .ok()
+    .flatten()
+}
+
+/// The text of one page, with character codes mapped to Unicode by each
+/// font's encoding and `ToUnicode` map. `None` if the decoder fails or
+/// panics; the caller then keeps the plain reading of the page.
+fn decode_page(doc: &pdf_extract::Document, page: u32) -> Option<String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut text = String::new();
+        let mut output = pdf_extract::PlainTextOutput::new(&mut text);
+        pdf_extract::output_doc_page(doc, &mut output, page).ok()?;
+        Some(text)
+    }))
     .ok()
     .flatten()
 }
