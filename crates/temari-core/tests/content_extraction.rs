@@ -15,7 +15,38 @@ fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
 /// A one-page PDF whose text layer shows `text` in Helvetica.
 fn pdf(text: &str) -> Vec<u8> {
     let stream = format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET");
-    let objects = [
+    pdf_with(
+        &stream,
+        &["<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string()],
+    )
+}
+
+/// A one-page PDF that shows the bytes 0x41, 0x42, and 0x43 in a font with
+/// its own encoding, whose `ToUnicode` map says they are 請, 求, and 書.
+/// Presentation and office software embeds Japanese text this way; read
+/// without the map, the bytes come out as "ABC".
+fn pdf_in_a_custom_encoding() -> Vec<u8> {
+    let cmap = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+                /CMapName /Custom-UCS def\n/CMapType 2 def\n\
+                1 begincodespacerange\n<00> <FF>\nendcodespacerange\n\
+                3 beginbfchar\n<41> <8ACB>\n<42> <6C42>\n<43> <66F8>\nendbfchar\n\
+                endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend";
+    pdf_with(
+        "BT /F1 12 Tf 72 720 Td <414243> Tj ET",
+        &[
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Custom /FirstChar 65 /LastChar 67 \
+             /Widths [1000 1000 1000] /ToUnicode 6 0 R \
+             /Encoding << /Type /Encoding /Differences [65 /g1 /g2 /g3] >> >>"
+                .to_string(),
+            format!("<< /Length {} >>\nstream\n{cmap}\nendstream", cmap.len()),
+        ],
+    )
+}
+
+/// A one-page PDF with the given content stream. Its font `F1` is object 5,
+/// the first of `font_objects`; the rest follow as objects 6, 7, and so on.
+fn pdf_with(stream: &str, font_objects: &[String]) -> Vec<u8> {
+    let mut objects = vec![
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
@@ -25,8 +56,8 @@ fn pdf(text: &str) -> Vec<u8> {
             "<< /Length {} >>\nstream\n{stream}\nendstream",
             stream.len()
         ),
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
     ];
+    objects.extend_from_slice(font_objects);
     let mut out = b"%PDF-1.4\n".to_vec();
     let mut offsets = Vec::new();
     for (i, body) in objects.iter().enumerate() {
@@ -152,6 +183,24 @@ fn pdf_text_layer_is_read() {
     let tmp = tempfile::tempdir().unwrap();
     let p = write(tmp.path(), "scan.pdf", &pdf("Invoice No. 2026-11"));
     assert_eq!(excerpt(&p, "pdf").as_deref(), Some("Invoice No. 2026-11"));
+}
+
+#[test]
+fn pdf_text_in_a_custom_encoding_is_decoded_through_its_unicode_map() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = write(tmp.path(), "seikyu.pdf", &pdf_in_a_custom_encoding());
+    assert_eq!(excerpt(&p, "pdf").as_deref(), Some("請求書"));
+}
+
+#[test]
+fn e_tax_xml_is_read_as_text() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = write(
+        tmp.path(),
+        "shinkoku.xtx",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DATA>所得税の確定申告</DATA>".as_bytes(),
+    );
+    assert!(excerpt(&p, "xtx").unwrap().contains("所得税の確定申告"));
 }
 
 #[test]
