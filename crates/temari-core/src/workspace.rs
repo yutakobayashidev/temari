@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use crate::classify::ItemFacts;
-use crate::identity::{FileId, Stamp, fingerprint};
+use crate::identity::{self, FileId, Stamp, fingerprint};
 use crate::store::{MoveState, RebuiltRecords, Store, WorkspaceRecord};
 use crate::time::{self, now_secs};
 
@@ -87,7 +87,7 @@ pub fn hand_over(store: &mut Store, path: &Path) -> Result<WorkspaceRecord> {
         bail!("{} is not a folder", path.display());
     }
     let id = FileId::of(&meta);
-    if store.workspace_by_id(id)?.is_some() {
+    if find(store, &path, id)?.is_some() {
         bail!("{} is already a Workspace", path.display());
     }
     if path.join(LIBRARY).exists() {
@@ -101,7 +101,7 @@ pub fn hand_over(store: &mut Store, path: &Path) -> Result<WorkspaceRecord> {
         baseline.push((FileId::of(&meta), meta.is_dir()));
     }
     let now = now_secs();
-    let ws = store.add_workspace(&path, id, LIBRARY, now)?;
+    let ws = store.add_workspace(&path, id, identity::volume_of(&path), LIBRARY, now)?;
     store.add_baseline(ws, &baseline)?;
     open(store, &path)
 }
@@ -112,7 +112,7 @@ pub fn open(store: &Store, path: &Path) -> Result<WorkspaceRecord> {
         .canonicalize()
         .with_context(|| format!("cannot open {}", path.display()))?;
     let id = FileId::of(&fs::metadata(&path)?);
-    let mut ws = store.workspace_by_id(id)?.with_context(|| {
+    let mut ws = find(store, &path, id)?.with_context(|| {
         format!(
             "{} is not a Workspace; run `temari init` to hand it over, or, if it was \
              copied or moved from another disk, `temari reconnect {} --from <old path>`",
@@ -125,6 +125,42 @@ pub fn open(store: &Store, path: &Path) -> Result<WorkspaceRecord> {
         ws.path = path;
     }
     Ok(ws)
+}
+
+/// The Workspace whose folder is at `path` with the identity `id`.
+///
+/// A device number is not stable: btrfs, LVM, and network file systems may
+/// give the same file system another one after a restart. So if no Workspace
+/// has this identity, one recorded with the same inode number on the same
+/// file system (by [`identity::volume_of`]) is this folder under a new device
+/// number, and its records are renumbered to match (ADR 0004). It is not, if
+/// the folder it was recorded at still has the recorded identity; that is a
+/// second mount or a clone of the file system.
+fn find(store: &Store, path: &Path, id: FileId) -> Result<Option<WorkspaceRecord>> {
+    let volume = identity::volume_of(path);
+    if let Some(mut ws) = store.workspace_by_id(id)? {
+        if let (None, Some(v)) = (ws.volume, volume) {
+            store.set_workspace_volume(ws.id, v)?;
+            ws.volume = Some(v);
+        }
+        return Ok(Some(ws));
+    }
+    let Some(volume) = volume else {
+        return Ok(None);
+    };
+    let mut recorded = store.workspaces_on_volume(volume, id.ino)?;
+    if recorded.len() != 1 {
+        return Ok(None);
+    }
+    let ws = recorded.remove(0);
+    let still_there = fs::metadata(&ws.path)
+        .map(|m| FileId::of(&m) == ws.id_on_disk)
+        .unwrap_or(false);
+    if still_there {
+        return Ok(None);
+    }
+    store.renumber_device(ws.id, ws.id_on_disk.dev, id.dev)?;
+    store.workspace_by_id(id)
 }
 
 /// A reconnection checked and ready to confirm: an existing Workspace's
@@ -167,7 +203,7 @@ pub fn prepare_reconnect(
         bail!("{} is not a folder", path.display());
     }
     let id = FileId::of(&meta);
-    if let Some(other) = store.workspace_by_id(id)? {
+    if let Some(other) = find(store, &path, id)? {
         bail!(
             "{} is already a Workspace (recorded at {})",
             path.display(),
