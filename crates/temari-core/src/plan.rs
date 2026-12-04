@@ -27,6 +27,8 @@ pub struct PlannedMove {
 pub struct HeldItem {
     pub item: ScannedItem,
     pub judgement: Judgement,
+    /// The judgement was made with an excerpt of the contents.
+    pub by_content: bool,
     pub reason: HoldReason,
 }
 
@@ -182,6 +184,7 @@ pub fn preview_plan(
             plan.held.push(HeldItem {
                 item: j.item,
                 judgement: j.judgement,
+                by_content: j.by_content,
                 reason: HoldReason::Unclear,
             });
         }
@@ -201,6 +204,7 @@ pub fn preview_plan(
             plan.held.push(HeldItem {
                 item,
                 judgement,
+                by_content,
                 reason: HoldReason::Drift,
             });
             continue;

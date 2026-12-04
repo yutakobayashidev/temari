@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod classify;
 pub mod content;
 pub mod drift;
+pub mod held_list;
 pub mod identity;
 pub mod jev;
 pub mod plan;
