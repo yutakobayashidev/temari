@@ -28,6 +28,31 @@ impl FileId {
     }
 }
 
+/// The file system's own identifier for the volume holding `path`, as
+/// `statfs` reports it. Unlike a device number, it stays the same across
+/// restarts on file systems that derive it from their UUID (and, on btrfs,
+/// from the subvolume). `None` where the file system gives none, and on
+/// platforms where it is derived from the device number.
+#[cfg(target_os = "linux")]
+pub fn volume_of(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut buf = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `c` is a valid C string and `buf` is writable for one `statfs`.
+    if unsafe { libc::statfs(c.as_ptr(), buf.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: `statfs` returned 0, so it filled `buf`; `fsid_t` is two C ints.
+    let val: [libc::c_int; 2] = unsafe { std::mem::transmute(buf.assume_init().f_fsid) };
+    let id = ((val[0] as u32 as u64) << 32) | val[1] as u32 as u64;
+    (id != 0).then_some(id)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn volume_of(_path: &Path) -> Option<u64> {
+    None
+}
+
 impl Stamp {
     pub fn of(meta: &Metadata) -> Self {
         Self {

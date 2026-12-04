@@ -38,6 +38,9 @@ pub struct WorkspaceRecord {
     pub id: i64,
     pub path: PathBuf,
     pub id_on_disk: FileId,
+    /// The identifier of the file system holding the Workspace, if it has one
+    /// (see [`crate::identity::volume_of`]).
+    pub volume: Option<u64>,
     pub library: String,
     pub handed_over_at: i64,
 }
@@ -320,6 +323,12 @@ impl Store {
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;",
         )?;
         conn.execute_batch(SCHEMA)?;
+        let has_volume = conn
+            .prepare("SELECT 1 FROM pragma_table_info('workspaces') WHERE name = 'volume'")?
+            .exists([])?;
+        if !has_volume {
+            conn.execute_batch("ALTER TABLE workspaces ADD COLUMN volume INTEGER")?;
+        }
         Ok(Self {
             conn,
             dir: dir.to_path_buf(),
@@ -357,12 +366,21 @@ impl Store {
         &mut self,
         path: &Path,
         id: FileId,
+        volume: Option<u64>,
         library: &str,
         now: i64,
     ) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO workspaces (path, dev, ino, library, handed_over_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![path.to_string_lossy(), id.dev as i64, id.ino as i64, library, now],
+            "INSERT INTO workspaces (path, dev, ino, volume, library, handed_over_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                path.to_string_lossy(),
+                id.dev as i64,
+                id.ino as i64,
+                volume.map(|v| v as i64),
+                library,
+                now
+            ],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -371,17 +389,70 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, path, dev, ino, library, handed_over_at FROM workspaces WHERE dev = ?1 AND ino = ?2",
+                "SELECT id, path, dev, ino, library, handed_over_at, volume FROM workspaces WHERE dev = ?1 AND ino = ?2",
                 params![id.dev as i64, id.ino as i64],
                 ws_row,
             )
             .optional()?)
     }
 
+    /// Workspaces recorded on the file system `volume` whose folder has the
+    /// inode number `ino`, whatever device number was recorded.
+    pub fn workspaces_on_volume(&self, volume: u64, ino: u64) -> Result<Vec<WorkspaceRecord>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, path, dev, ino, library, handed_over_at, volume FROM workspaces
+             WHERE volume = ?1 AND ino = ?2 ORDER BY id",
+        )?;
+        let rows = st
+            .query_map(params![volume as i64, ino as i64], ws_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Records the identifier of the file system holding the Workspace.
+    pub fn set_workspace_volume(&self, ws: i64, volume: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE workspaces SET volume = ?2 WHERE id = ?1",
+            params![ws, volume as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Replaces the device number `old` with `new` in every identity recorded
+    /// for the Workspace, in one transaction. Identities on other devices,
+    /// such as a file system mounted inside the Workspace, are left as they are.
+    pub fn renumber_device(&self, ws: i64, old: u64, new: u64) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let p = params![ws, old as i64, new as i64];
+        tx.execute(
+            "UPDATE workspaces SET dev = ?3 WHERE id = ?1 AND dev = ?2",
+            p,
+        )?;
+        for table in [
+            "baseline",
+            "sightings",
+            "exclusions",
+            "questions",
+            "destination_folders",
+        ] {
+            tx.execute(
+                &format!("UPDATE {table} SET dev = ?3 WHERE workspace_id = ?1 AND dev = ?2"),
+                p,
+            )?;
+        }
+        tx.execute(
+            "UPDATE moves SET dev = ?3
+             WHERE dev = ?2 AND run_id IN (SELECT id FROM runs WHERE workspace_id = ?1)",
+            p,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Every Workspace, in the order they were handed over.
     pub fn workspaces(&self) -> Result<Vec<WorkspaceRecord>> {
         let mut st = self.conn.prepare(
-            "SELECT id, path, dev, ino, library, handed_over_at FROM workspaces ORDER BY id",
+            "SELECT id, path, dev, ino, library, handed_over_at, volume FROM workspaces ORDER BY id",
         )?;
         let rows = st
             .query_map([], ws_row)?
@@ -394,7 +465,7 @@ impl Store {
     /// opened and another folder was handed over at its old path.
     pub fn workspaces_by_path(&self, path: &Path) -> Result<Vec<WorkspaceRecord>> {
         let mut st = self.conn.prepare(
-            "SELECT id, path, dev, ino, library, handed_over_at FROM workspaces WHERE path = ?1 ORDER BY id",
+            "SELECT id, path, dev, ino, library, handed_over_at, volume FROM workspaces WHERE path = ?1 ORDER BY id",
         )?;
         let rows = st
             .query_map(params![path.to_string_lossy()], ws_row)?
@@ -546,7 +617,8 @@ impl Store {
             )?;
         }
         tx.execute(
-            "UPDATE workspaces SET path = ?2, dev = ?3, ino = ?4 WHERE id = ?1",
+            // The volume is recorded again when the Workspace is next opened.
+            "UPDATE workspaces SET path = ?2, dev = ?3, ino = ?4, volume = NULL WHERE id = ?1",
             params![ws.id, path.to_string_lossy(), id.dev as i64, id.ino as i64],
         )?;
         tx.execute(
@@ -1421,6 +1493,7 @@ fn ws_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkspaceRecord> {
         },
         library: r.get(4)?,
         handed_over_at: r.get(5)?,
+        volume: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),
     })
 }
 
