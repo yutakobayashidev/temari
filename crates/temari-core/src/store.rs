@@ -107,6 +107,24 @@ pub struct QuestionRecord {
     /// The Item's name directly under the Workspace when last seen.
     pub name: String,
     pub opened_at: i64,
+    /// What the latest Run that judged the Item leaned toward, if anything.
+    pub suggestion: Option<Suggestion>,
+}
+
+/// The judgement a Run made about a Held Item, kept with its Question as a
+/// starting answer for the user. Nothing is moved on a Suggestion alone
+/// (ADR 0012).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Suggestion {
+    /// The Destination chosen.
+    pub destination: String,
+    /// Confidence of the choice.
+    pub confidence: f64,
+    /// Probability that the name (and the excerpt, if any) settles a single
+    /// Destination.
+    pub scope: f64,
+    /// The judgement was made with an excerpt of the contents.
+    pub by_content: bool,
 }
 
 /// The answer a user gave to a Question.
@@ -328,6 +346,17 @@ impl Store {
             .exists([])?;
         if !has_volume {
             conn.execute_batch("ALTER TABLE workspaces ADD COLUMN volume INTEGER")?;
+        }
+        let has_suggestion = conn
+            .prepare("SELECT 1 FROM pragma_table_info('questions') WHERE name = 'suggestion'")?
+            .exists([])?;
+        if !has_suggestion {
+            conn.execute_batch(
+                "ALTER TABLE questions ADD COLUMN suggestion TEXT;
+                 ALTER TABLE questions ADD COLUMN suggestion_confidence REAL;
+                 ALTER TABLE questions ADD COLUMN suggestion_scope REAL;
+                 ALTER TABLE questions ADD COLUMN suggestion_by_content INTEGER;",
+            )?;
         }
         Ok(Self {
             conn,
@@ -847,6 +876,13 @@ impl Store {
             bail!("there is no Destination or Subdivision named {name:?}");
         }
         withdraw_automatic_in(&tx, ws, &format!("{name:?} was removed"), true)?;
+        // A Suggestion names a Destination, never a Subdivision.
+        tx.execute(
+            "UPDATE questions SET suggestion = NULL, suggestion_confidence = NULL,
+               suggestion_scope = NULL, suggestion_by_content = NULL
+             WHERE workspace_id = ?1 AND state = 'open' AND suggestion = ?2",
+            params![ws, name],
+        )?;
         tx.execute(
             &format!(
                 "DELETE FROM destination_folders WHERE workspace_id = ?1 AND {}",
@@ -1011,11 +1047,22 @@ impl Store {
     /// Open Questions, oldest first.
     pub fn open_questions(&self, ws: i64) -> Result<Vec<QuestionRecord>> {
         let mut st = self.conn.prepare(
-            "SELECT id, dev, ino, name, opened_at FROM questions
+            "SELECT id, dev, ino, name, opened_at, suggestion, suggestion_confidence,
+                    suggestion_scope, suggestion_by_content
+             FROM questions
              WHERE workspace_id = ?1 AND state = 'open' ORDER BY id",
         )?;
         let rows = st
             .query_map(params![ws], |r| {
+                let suggestion = match r.get::<_, Option<String>>(5)? {
+                    Some(destination) => Some(Suggestion {
+                        destination,
+                        confidence: r.get(6)?,
+                        scope: r.get(7)?,
+                        by_content: r.get::<_, i64>(8)? != 0,
+                    }),
+                    None => None,
+                };
                 Ok(QuestionRecord {
                     id: r.get(0)?,
                     file: FileId {
@@ -1024,10 +1071,31 @@ impl Store {
                     },
                     name: r.get(3)?,
                     opened_at: r.get(4)?,
+                    suggestion,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Replaces the Suggestion of the open Question about an Item; `None`
+    /// drops it.
+    pub fn set_suggestion(&self, ws: i64, id: FileId, s: Option<&Suggestion>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE questions SET suggestion = ?4, suggestion_confidence = ?5,
+               suggestion_scope = ?6, suggestion_by_content = ?7
+             WHERE workspace_id = ?1 AND dev = ?2 AND ino = ?3 AND state = 'open'",
+            params![
+                ws,
+                id.dev as i64,
+                id.ino as i64,
+                s.map(|s| &s.destination),
+                s.map(|s| s.confidence),
+                s.map(|s| s.scope),
+                s.map(|s| s.by_content as i64),
+            ],
+        )?;
+        Ok(())
     }
 
     /// Open Questions about Items and about Structure Drift together.
@@ -1416,9 +1484,14 @@ fn insert_subdivisions_in(tx: &Connection, ws: i64, d: &Destination) -> Result<(
 }
 
 /// Rewrites the records naming `old` or a place inside it to name `new`:
-/// moves and their paths, folders Runs made, remembered folders, and open
-/// Questions about Structure Drift inside it.
+/// moves and their paths, folders Runs made, remembered folders, open
+/// Questions about Structure Drift inside it, and Suggestions naming it.
 fn rewrite_place_in(tx: &Connection, ws: i64, old: &str, new: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE questions SET suggestion = ?3
+         WHERE workspace_id = ?1 AND state = 'open' AND suggestion = ?2",
+        params![ws, old, new],
+    )?;
     tx.execute(
         &format!(
             "UPDATE destination_folders SET name = ?3 || substr(name, length(?2) + 1)

@@ -10,7 +10,7 @@ use anyhow::{Result, bail};
 
 use crate::plan::{HoldReason, Plan, PlannedMove, free_target};
 use crate::run::apply_as;
-use crate::store::{Answer, QuestionRecord, Store, WorkspaceRecord};
+use crate::store::{Answer, QuestionRecord, Store, Suggestion, WorkspaceRecord};
 use crate::structure::Destination;
 use crate::time::now_secs;
 use crate::workspace::{self, Readiness, ScannedItem, State};
@@ -36,13 +36,23 @@ pub enum Outcome {
 }
 
 /// Opens a Question for each Item the Plan holds because no single
-/// Destination clearly fits it. Items held by Structure Drift get none; the
+/// Destination clearly fits it, and keeps the Plan's judgement of the Item
+/// with it as its Suggestion. Items held by Structure Drift get none; the
 /// Drift has its own Question. An Item that already has an open Question
-/// keeps it, under its current name.
+/// keeps it, under its current name, and its Suggestion is replaced.
 pub(crate) fn open_for_held(store: &Store, ws: &WorkspaceRecord, plan: &Plan) -> Result<()> {
     let now = now_secs();
+    let structure = store.structure(ws.id)?;
     for h in plan.held.iter().filter(|h| h.reason == HoldReason::Unclear) {
         store.open_question(ws.id, h.item.file, &h.item.name, now)?;
+        // A judgement naming no Destination of the Structure suggests nothing.
+        let suggestion = structure.get(&h.judgement.choice).map(|_| Suggestion {
+            destination: h.judgement.choice.clone(),
+            confidence: h.judgement.confidence,
+            scope: h.judgement.scope,
+            by_content: h.by_content,
+        });
+        store.set_suggestion(ws.id, h.item.file, suggestion.as_ref())?;
     }
     Ok(())
 }
@@ -179,7 +189,17 @@ fn locate(
     readiness: Readiness,
 ) -> Result<std::result::Result<ScannedItem, Outcome>> {
     let scanned = workspace::scan(store, ws, readiness)?;
-    let item = scanned.into_iter().find(|i| i.file == q.file);
+    locate_in(store, ws, q, &scanned)
+}
+
+/// [`locate`] in an existing scan of the Workspace.
+pub(crate) fn locate_in(
+    store: &Store,
+    ws: &WorkspaceRecord,
+    q: &QuestionRecord,
+    scanned: &[ScannedItem],
+) -> Result<std::result::Result<ScannedItem, Outcome>> {
+    let item = scanned.iter().find(|i| i.file == q.file).cloned();
     if let Some(reason) = settled(item.as_ref()) {
         store.close_question(ws.id, q.file, reason, now_secs())?;
         return Ok(Err(Outcome::Closed(reason.into())));

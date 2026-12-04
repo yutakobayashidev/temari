@@ -26,7 +26,15 @@ Ctrl-C during the moves stops before the next move. Every approved move was reco
 
 ## Answering Questions
 
-A command lists open Questions one at a time and offers the answers that fit each Question, plus "later", which leaves it open. Questions about Structure Drift come first, because resolving them changes where Held Items may go. Each answer is kept as soon as it is given, so stopping partway loses nothing.
+`questions` asks open Questions about Structure Drift one at a time first, because resolving them changes where Held Items may go. Each of those answers is kept as soon as it is given, so stopping partway loses nothing.
+
+It then opens every open Question about a Held Item as one list in `$VISUAL` or `$EDITOR` ([ADR 0012](adr/0012-answer-held-items-in-one-edited-list-prefilled-with-suggestions.md)). A comment at the top explains the format. Each line reads `<answer> / <Item name>`, where the answer is a Destination name, `later`, or `exclude`, matched without regard to case. Lines are sorted by answer and then by name, so Items suggested for the same Destination are read together. Temari prefills a line with the suggested Destination when the Suggestion's choice confidence and scope are both at least 0.7, and with `later` otherwise; a weaker Suggestion appears as a `# maybe …` comment above the line. Siblings, Items whose names differ only by a copy mark such as ` (1)` or `-1` before the extension, take the answer of the most confident sibling that clears 0.7. A line `+ name: description` adds a Destination that the lines below it may name.
+
+After the editor closes, Temari reads the list back. If any line has an answer that is not a Destination, `later`, or `exclude`, names an Item without an open Question, or repeats an Item, it lists those lines and changes nothing; the list can be edited again or left. Otherwise it shows the Destinations to add, how many Items go to each Destination, how many are excluded, and how many Questions stay open, and asks once. Declining changes nothing. On confirmation, the moves are one manual Run: each Item is checked just before it moves, Ctrl-C stops the Run as with `run`, and `undo` returns the moves together. A line left as `later`, or deleted, leaves its Question open.
+
+`questions --list` prints the same list to standard output, and `questions --apply <file>` reads an edited copy and asks the same confirmation; `--yes` skips it. These serve scripts and terminals without an editor. `questions --each` asks about each Held Item in turn, as before, and shows the Suggestion. `--now` lets Items that changed in the last ten minutes move.
+
+At the end of a manual Run that leaves Questions about Held Items open, Temari offers to open the list. It does not offer it with `--yes` or `--dry-run`.
 
 ## Permitting Automatic Organization
 

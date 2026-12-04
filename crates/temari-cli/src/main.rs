@@ -10,6 +10,7 @@ use temari_core::catalog;
 use temari_core::classify::{Classifier, propose};
 use temari_core::content;
 use temari_core::drift::{self, Drift, DriftKind, DriftOutcome};
+use temari_core::held_list::{self, Edited};
 use temari_core::jev::Jev;
 use temari_core::plan::{HoldReason, MoveGroup, PlannedMove, RunKind, make_plan, preview_plan};
 use temari_core::questions::{self, Outcome};
@@ -101,11 +102,25 @@ enum Cmd {
         #[command(subcommand)]
         action: AutoCmd,
     },
-    /// Answer open Questions about Structure Drift and Held Items, one at a time.
+    /// Answer open Questions: Structure Drift one at a time, then every Held
+    /// Item in one list opened in $VISUAL or $EDITOR.
     Questions {
         /// Allow moving Items that changed in the last ten minutes.
         #[arg(long)]
         now: bool,
+        /// Print the list of Held Items with Temari's Suggestions instead of
+        /// opening an editor.
+        #[arg(long, conflicts_with_all = ["apply", "each"])]
+        list: bool,
+        /// Apply an edited list of Held Items.
+        #[arg(long, value_name = "FILE", conflicts_with = "each")]
+        apply: Option<PathBuf>,
+        /// With `--apply`, apply without asking for confirmation.
+        #[arg(long, requires = "apply")]
+        yes: bool,
+        /// Ask about each Held Item in turn instead of opening the list.
+        #[arg(long)]
+        each: bool,
     },
     /// Show the Workspace's Structure, Structure Drift, Runs, Items, and open Questions.
     Status,
@@ -390,6 +405,9 @@ pub(crate) fn dispatch<C: Classifier>(
             if !dry_run {
                 print_crowded(&store, &ws)?;
             }
+            if !dry_run && !yes {
+                offer_list(&mut store, &ws, question_readiness(now))?;
+            }
         }
         Cmd::Undo {
             move_: Some(id), ..
@@ -516,18 +534,27 @@ pub(crate) fn dispatch<C: Classifier>(
                 println!("Automatic Organization was not on.");
             }
         }
-        Cmd::Questions { now } => {
+        Cmd::Questions {
+            now,
+            list,
+            apply,
+            yes,
+            each,
+        } => {
             let ws = workspace::open(&store, &cli.workspace)?;
-            let readiness = Readiness {
-                // An Item with a Question was already eligible when it was held.
-                wait_secs: 0,
-                stable_secs: if now {
-                    0
-                } else {
-                    Readiness::default().stable_secs
-                },
-            };
-            answer_questions(&mut store, &ws, readiness)?;
+            let readiness = question_readiness(now);
+            if list {
+                let open = questions::open(&store, &ws, readiness)?;
+                print!("{}", held_list::render(&store.structure(ws.id)?, &open));
+            } else if let Some(file) = apply {
+                let text = std::fs::read_to_string(&file)
+                    .with_context(|| format!("reading {}", file.display()))?;
+                let open = questions::open(&store, &ws, readiness)?;
+                let edited = held_list::parse(&text, &store.structure(ws.id)?, &open)?;
+                confirm_and_apply(&mut store, &ws, &edited, readiness, yes)?;
+            } else {
+                answer_questions(&mut store, &ws, readiness, each)?;
+            }
         }
     }
     Ok(())
@@ -557,9 +584,30 @@ fn print_open_questions(store: &Store, ws: &WorkspaceRecord) -> Result<()> {
     Ok(())
 }
 
-/// Asks each open Question in turn. Every answer is kept as soon as it is
-/// given, so stopping partway (end of input or Ctrl-C) loses nothing.
-fn answer_questions(store: &mut Store, ws: &WorkspaceRecord, readiness: Readiness) -> Result<()> {
+/// How ready an Item with a Question must be to move. An Item with a
+/// Question was already eligible when it was held, so only recent changes
+/// keep it in place, and `--now` drops that too.
+fn question_readiness(now: bool) -> Readiness {
+    Readiness {
+        wait_secs: 0,
+        stable_secs: if now {
+            0
+        } else {
+            Readiness::default().stable_secs
+        },
+    }
+}
+
+/// Asks each open Question about Structure Drift in turn, then opens the
+/// list of Held Items, or with `each` asks about them in turn too. Every
+/// answer to a single Question is kept as soon as it is given, so stopping
+/// partway (end of input or Ctrl-C) loses nothing.
+fn answer_questions(
+    store: &mut Store,
+    ws: &WorkspaceRecord,
+    readiness: Readiness,
+    each: bool,
+) -> Result<()> {
     // Drift first: resolving it can change where Held Items may go.
     let drifts = drift::open(store, ws)?;
     let open = questions::open(store, ws, readiness)?;
@@ -567,7 +615,11 @@ fn answer_questions(store: &mut Store, ws: &WorkspaceRecord, readiness: Readines
         println!("No open Questions.");
         return Ok(());
     }
-    let total = drifts.len() + open.len();
+    let total = if each {
+        drifts.len() + open.len()
+    } else {
+        drifts.len()
+    };
     for (i, (q, d)) in drifts.iter().enumerate() {
         println!(
             "\n[{}/{total}] Destination {} — {}.",
@@ -593,12 +645,26 @@ fn answer_questions(store: &mut Store, ws: &WorkspaceRecord, readiness: Readines
             Some(DriftOutcome::Closed(why)) => println!("  Closed without an answer: {why}."),
         }
     }
+    if !each {
+        if !drifts.is_empty() {
+            println!();
+        }
+        return edit_list(store, ws, readiness);
+    }
+    let structure = store.structure(ws.id)?;
     for (i, q) in open.iter().enumerate() {
         println!(
             "\n[{}/{total}] {} — no single Destination clearly fits it.",
             drifts.len() + i + 1,
             q.name
         );
+        if let Some(s) = q
+            .suggestion
+            .as_ref()
+            .filter(|s| structure.get(&s.destination).is_some())
+        {
+            println!("  Temari leans toward {}.", held_list::describe(s));
+        }
         let Some(outcome) = answer_one(store, ws, q, readiness)? else {
             println!("\nStopped. Answers so far are kept.");
             break;
@@ -719,6 +785,137 @@ fn answer_one(
             _ => {}
         }
     }
+}
+
+/// At the end of an interactive manual Run, offers to open the list of
+/// Held Items if any Question about one is open.
+fn offer_list(store: &mut Store, ws: &WorkspaceRecord, readiness: Readiness) -> Result<()> {
+    let n = store.open_questions(ws.id)?.len();
+    if n == 0 {
+        return Ok(());
+    }
+    let noun = if n == 1 { "Item" } else { "Items" };
+    let prompt =
+        format!("\nOpen the list of {n} Held {noun} in your editor to answer them? [y/N] ");
+    match ask_line(&prompt)? {
+        Some(answer) if answer.eq_ignore_ascii_case("y") => edit_list(store, ws, readiness),
+        _ => Ok(()),
+    }
+}
+
+/// Opens the list of Held Items in the editor, reads it back, and applies
+/// it once the user confirms the counts. A list that cannot be read can be
+/// edited again; nothing changes until it is confirmed.
+fn edit_list(store: &mut Store, ws: &WorkspaceRecord, readiness: Readiness) -> Result<()> {
+    let open = questions::open(store, ws, readiness)?;
+    if open.is_empty() {
+        println!("No open Questions about Held Items.");
+        return Ok(());
+    }
+    let structure = store.structure(ws.id)?;
+    let dir = std::env::temp_dir().join(format!("temari-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join("held-items.txt");
+    std::fs::write(&file, held_list::render(&structure, &open))?;
+    let edited = loop {
+        let read = open_in_editor(&file)
+            .and_then(|()| Ok(std::fs::read_to_string(&file)?))
+            .and_then(|text| held_list::parse(&text, &structure, &open));
+        match read {
+            Ok(edited) => break Some(edited),
+            Err(e) => {
+                println!("{e:#}");
+                match ask_line("[e]dit the list again, or [q]uit? ")? {
+                    Some(a) if a.eq_ignore_ascii_case("e") => continue,
+                    _ => break None,
+                }
+            }
+        }
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    match edited {
+        Some(edited) => confirm_and_apply(store, ws, &edited, readiness, false),
+        None => {
+            println!("Nothing changed.");
+            print_open_questions(store, ws)
+        }
+    }
+}
+
+/// Shows what an edited list would do, asks once unless `yes`, and applies it.
+fn confirm_and_apply(
+    store: &mut Store,
+    ws: &WorkspaceRecord,
+    edited: &Edited,
+    readiness: Readiness,
+    yes: bool,
+) -> Result<()> {
+    if edited.is_empty() {
+        println!(
+            "The list answers nothing; {} Questions stay open.",
+            edited.open
+        );
+        return Ok(());
+    }
+    let structure = store.structure(ws.id)?;
+    println!("The list will:");
+    for d in &edited.added {
+        println!("  add the Destination {}", d.name);
+    }
+    for (name, n) in edited.counts(&structure) {
+        println!("  move {n} {} to {name}", items(n));
+    }
+    if !edited.excluded.is_empty() {
+        let n = edited.excluded.len();
+        println!("  exclude {n} {}", items(n));
+    }
+    println!("  leave {} Questions open", edited.open);
+    if !yes {
+        match ask_line("Apply? [y/N] ")? {
+            Some(a) if a.eq_ignore_ascii_case("y") => {}
+            _ => {
+                println!("Nothing changed.");
+                return Ok(());
+            }
+        }
+    }
+    let stop = if edited.moves.is_empty() {
+        None
+    } else {
+        Some(stop_on_ctrl_c()?)
+    };
+    let never = || false;
+    let stop: &dyn Fn() -> bool = match &stop {
+        Some(f) => f,
+        None => &never,
+    };
+    let applied = held_list::apply(store, ws, edited, readiness, stop)?;
+    let w = shell(&ws.path);
+    if let Some(report) = &applied.run {
+        println!("\nRun {}: moved {} Items.", report.run_id, report.done);
+        if report.stopped {
+            println!(
+                "Stopped. Continue with `temari -w {w} run --continue --run {}`.",
+                report.run_id
+            );
+        }
+        println!("Undo with `temari -w {w} undo --run {}`.", report.run_id);
+    }
+    if applied.excluded > 0 {
+        println!(
+            "Excluded {} {}. Temari will not organize them.",
+            applied.excluded,
+            items(applied.excluded)
+        );
+    }
+    for (item, why) in &applied.not_done {
+        println!("  not done for {item}: {why}");
+    }
+    print_open_questions(store, ws)
+}
+
+fn items(n: usize) -> &'static str {
+    if n == 1 { "Item" } else { "Items" }
 }
 
 fn run(
@@ -1031,7 +1228,11 @@ const CONTENT_MARK: &str = "[contents]";
 /// Ctrl-C during the moves stops before the next move (a Stopped Run).
 fn stop_on_ctrl_c() -> Result<impl Fn() -> bool> {
     static STOP: AtomicBool = AtomicBool::new(false);
-    ctrlc::set_handler(|| STOP.store(true, Ordering::SeqCst))?;
+    static HANDLED: AtomicBool = AtomicBool::new(false);
+    // One process may apply a Plan and then a list of Held Items.
+    if !HANDLED.swap(true, Ordering::SeqCst) {
+        ctrlc::set_handler(|| STOP.store(true, Ordering::SeqCst))?;
+    }
     println!("Press Ctrl-C to stop after the current move.");
     Ok(|| STOP.load(Ordering::SeqCst))
 }
@@ -1076,18 +1277,7 @@ fn inspect(moves: Vec<PlannedMove>) -> Result<Vec<PlannedMove>> {
         text.push('\n');
     }
     std::fs::write(&file, text)?;
-    let editor = std::env::var("VISUAL")
-        .or_else(|_| std::env::var("EDITOR"))
-        .unwrap_or_else(|_| "vi".into());
-    let status = Command::new("sh")
-        .arg("-c")
-        .arg(format!("{editor} \"$1\""))
-        .arg("sh")
-        .arg(&file)
-        .status()?;
-    if !status.success() {
-        bail!("{editor} exited with {status}");
-    }
+    open_in_editor(&file)?;
     let kept: std::collections::HashSet<String> = std::fs::read_to_string(&file)?
         .lines()
         .filter(|l| !l.starts_with('#'))
@@ -1100,6 +1290,23 @@ fn inspect(moves: Vec<PlannedMove>) -> Result<Vec<PlannedMove>> {
         .collect();
     println!("  {} moves remain in this group.", moves.len());
     Ok(moves)
+}
+
+/// Opens `file` in `$VISUAL`, else `$EDITOR`, else `vi`, and waits for it.
+fn open_in_editor(file: &std::path::Path) -> Result<()> {
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| "vi".into());
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(format!("{editor} \"$1\""))
+        .arg("sh")
+        .arg(file)
+        .status()?;
+    if !status.success() {
+        bail!("{editor} exited with {status}");
+    }
+    Ok(())
 }
 
 fn ask(prompt: &str) -> Result<String> {
