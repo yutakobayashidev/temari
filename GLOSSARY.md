@@ -57,6 +57,10 @@ _Avoid_: Fallback, Others, misc
 A decision Temari asks the user to make because it must not make it alone, about a Held Item or a Structure Drift; an Item or a Destination has at most one open Question, and Temari keeps the answer.
 _Avoid_: Pending folder, needs attention
 
+**Suggestion**:
+The Destination Temari leaned toward for a Held Item, kept with the Item's Question and shown to the user as a starting answer; Temari never moves an Item on a Suggestion alone.
+_Avoid_: Guess, fallback, default Destination
+
 **Moved-Back Item**:
 An Item that the user returned to where it was before Temari moved it, recognized as the same Item or as an exact copy of it, which Temari must not move again unless the user asks.
 _Avoid_: Excluded file, ignored name
