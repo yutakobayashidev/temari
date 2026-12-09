@@ -5,15 +5,15 @@ version: 'v0.0.3'
 workflows:
     '.github/workflows/ci.yml':
         - 'actions/checkout@v7.0.1'
-        - 'nixbuild/nix-quick-install-action@v35'
+        - 'nixbuild/nix-quick-install-action@v36'
 dependencies:
     'actions/checkout@v7.0.1':
         ref: 'v7.0.1'
         commit: 'sha1-3d3c42e5aac5ba805825da76410c181273ba90b1'
         owner_id: 44036562
         repo_id: 197814629
-    'nixbuild/nix-quick-install-action@v35':
-        ref: 'v35'
-        commit: 'sha1-9f63be77f412a248c9d9a65a4c82cf066cdf8f0c'
+    'nixbuild/nix-quick-install-action@v36':
+        ref: 'v36'
+        commit: 'sha1-e0ea8f6061c766e5c1d927cea8be769a1c5108a9'
         owner_id: 60610456
         repo_id: 296639338

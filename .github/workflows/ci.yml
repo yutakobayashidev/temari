@@ -42,7 +42,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Nix
-        uses: nixbuild/nix-quick-install-action@v35
+        uses: nixbuild/nix-quick-install-action@v36
         with:
           github_access_token: ${{ github.token }}
           nix_conf: |
